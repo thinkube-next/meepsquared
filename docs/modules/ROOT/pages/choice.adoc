@@ -99,6 +99,21 @@ The trainer logs `milestone/<group>/right` and `milestone/<group>/of`. No `miles
 
 A checkpoint holds the same adapter, head and `choice.json` files, plus Transformers' `optimizer.pt`, `scheduler.pt`, `rng_state.pth` and `trainer_state.json`. `train(resume=True)` (or `meepsquared train --resume`) goes on at the next question and step.
 
+== Answering and scoring with a saved model
+
+`MeepChooser` loads a saved folder (or a milestone's) on the base model its `choice.json` names, or on the one given, loaded for the training's method:
+
+[source,python]
+----
+chooser = m2.MeepChooser.from_pretrained("out/choice")
+chooser.answer([{"prompt": "...", "candidates": ["bug", "feature", "question"]}])
+# [{"chosen": 0, "probability": 0.93, "probabilities": [0.93, 0.05, 0.02]}]
+chooser.score("test.jsonl", "out/scored")
+# {"react": {"right": 270, "of": 300}, ...}
+----
+
+`score` needs `right` in each row. It counts the rows whose top candidate is right, by `group`. With a folder, it writes `answers.jsonl` (as a milestone's) and `scores.json` there. The command is `meepsquared score FOLDER DATA --output OUT`.
+
 == Going on in a new training
 
 `start_from` names a state that a new training goes on from: a checkpoint folder of another choice training, or a file of a state made elsewhere.

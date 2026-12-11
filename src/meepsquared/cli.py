@@ -5,6 +5,9 @@
 
     meepsquared train job.yaml               prints the plan, trains, and saves the adapter in the job's output folder
     meepsquared train job.yaml --plan-only   prints the plan and stops; nothing is trained
+    meepsquared score FOLDER DATA --output OUT
+                                        answers DATA's questions with the choice model saved in FOLDER and
+                                        writes answers.jsonl and scores.json in OUT (see meepsquared.chooser)
     --json                              prints the plan and the result as JSON, for a platform to read
     --status-file STATUS.json           writes the training's state there as it goes (see meepsquared._sessions)
     --stop-file STOP                    when this file exists, stops at the end of the step with a checkpoint
@@ -47,6 +50,13 @@ def parser() -> argparse.ArgumentParser:
                                                           "its key; found there when made before from the same inputs")
     preprocess.add_argument("--json", action="store_true", help="print the outcome as JSON: folder, key, found, "
                                                                 "report")
+    score = commands.add_parser("score", help="answer a file of choice questions with a trained choice model and "
+                                              "count the right answers, by group")
+    score.add_argument("folder", help="the folder a choice training saved, or one of its milestones")
+    score.add_argument("data", help="a .jsonl or .parquet file of questions, each with its right candidates")
+    score.add_argument("--output", required=True, help="the folder answers.jsonl and scores.json are written to")
+    score.add_argument("--model", help="the base model's path or id, when not the one the training named")
+    score.add_argument("--json", action="store_true", help="print the scores as JSON")
     return command
 
 
@@ -55,6 +65,8 @@ def main(argv: Optional[list] = None) -> int:
     args = command.parse_args(argv)
     if args.command == "preprocess":
         return _preprocess(args)
+    if args.command == "score":
+        return _score(args)
     if args.plan_only and (args.status_file or args.stop_file or args.resume):
         command.error("--plan-only trains nothing; --status-file, --stop-file and --resume are for a training")
     try:
@@ -75,6 +87,22 @@ def _preprocess(args) -> int:
     outcome = TrainingJob.from_yaml(args.job).preprocess(args.cache)
     if args.json:
         print(json.dumps(outcome.to_dict()), flush=True)
+    return 0
+
+
+def _score(args) -> int:
+    from meepsquared.chooser import MeepChooser
+
+    chooser = MeepChooser.from_pretrained(args.folder, model=args.model)
+    scores = chooser.score(args.data, args.output)
+    if args.json:
+        print(json.dumps(scores), flush=True)
+    else:
+        right = sum(s["right"] for s in scores.values())
+        total = sum(s["of"] for s in scores.values())
+        for group, s in scores.items():
+            print(f"{group}: {s['right']} of {s['of']} right ({s['right'] / s['of']:.1%})")
+        print(f"meepsquared: {right} of {total} right ({right / total:.1%}); answers in {args.output}", flush=True)
     return 0
 
 

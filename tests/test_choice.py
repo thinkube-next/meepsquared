@@ -820,3 +820,34 @@ def test_the_group_column_is_part_of_the_preprocessed_folders_key(tokenizer, tmp
     grouped = make_job(tokenizer, tmp_path, data=data, recipe={"train_group_column": "question"})
     assert "train_group_column" not in _choice.inputs(plain, tokenizer)
     assert _choice.inputs(grouped, tokenizer)["train_group_column"] == "question"
+
+
+def test_a_saved_choice_model_answers_and_scores_as_it_did_when_saved(tokenizer, tmp_path):
+    saved = chooser_of(tokenizer, per_pass=None)
+    torch.manual_seed(1)
+    with torch.no_grad():
+        for p in saved.trainable().values():
+            p.add_(torch.randn_like(p) * 0.1)
+    config = {"head": "set", "set_layers": 1, "none_output": False, "model": "unused", "method": "lora",
+              "candidates_per_pass": None}
+    _choice.save(saved, tmp_path / "model", config, tokenizer)
+    data = write(tmp_path / "test.jsonl", rows(6))
+    expected = _choice.answer(saved, _choice.read_encoded(data, tokenizer, "data", target=False, right=True)[0])
+    loaded = m2.MeepChooser.from_pretrained(tmp_path / "model", model=make_model(tokenizer))
+    answers = loaded.answer(data)
+    assert [a["chosen"] for a in answers] == [best for best, *_ in expected]
+    for a, (_, probability, each) in zip(answers, expected):
+        assert a["probability"] == pytest.approx(probability, abs=1e-5)
+        assert a["probabilities"] == pytest.approx(each, abs=1e-5)
+    scores = loaded.score(data, tmp_path / "scored")
+    assert scores == _choice.score(_choice.read_encoded(data, tokenizer, "data", target=False, right=True)[0],
+                                   expected)
+    assert json.loads((tmp_path / "scored" / "scores.json").read_text()) == scores
+    written = [json.loads(line) for line in (tmp_path / "scored" / _choice.ANSWERS).read_text().splitlines()]
+    assert [w["chosen"] for w in written] == [a["chosen"] for a in answers]
+    assert {w["group"] for w in written} == {"even", "odd"}
+
+
+def test_a_folder_without_a_choice_model_is_refused(tmp_path):
+    with pytest.raises(FileNotFoundError, match="not a folder a choice training saved"):
+        m2.MeepChooser.from_pretrained(tmp_path)
