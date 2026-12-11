@@ -112,7 +112,9 @@ chooser.score("test.jsonl", "out/scored")
 # {"react": {"right": 270, "of": 300}, ...}
 ----
 
-`score` needs `right` in each row. It counts the rows whose top candidate is right, by `group`. With a folder, it writes `answers.jsonl` (as a milestone's) and `scores.json` there. The command is `meepsquared score FOLDER DATA --output OUT`.
+`score` needs `right` in each row. It counts the rows whose top candidate is right, by `group`. With a folder, each row's answer is added to `answers.jsonl` (as a milestone's) as soon as it is found, and `scores.json` is written at the end. A scoring that stops keeps the answers it wrote: run again into the same folder with the same data, it goes on from the next row. A folder holding answers that do not fit the data is refused. `progress`, when given, is called after each row with the number answered and the counts so far, so a long scoring shows its share right while it runs.
+
+The command is `meepsquared score FOLDER DATA --output OUT`. Every 100 rows it prints, on standard error, the rows answered and the share right so far, overall and by group.
 
 == Going on in a new training
 

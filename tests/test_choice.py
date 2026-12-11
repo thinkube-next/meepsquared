@@ -848,6 +848,55 @@ def test_a_saved_choice_model_answers_and_scores_as_it_did_when_saved(tokenizer,
     assert {w["group"] for w in written} == {"even", "odd"}
 
 
+def test_a_scoring_writes_each_answer_as_it_goes_and_reports_the_counts_so_far(tokenizer, tmp_path):
+    _choice.save(chooser_of(tokenizer, per_pass=None), tmp_path / "model",
+                 {"head": "set", "set_layers": 1, "none_output": False, "model": "unused", "method": "lora",
+                  "candidates_per_pass": None}, tokenizer)
+    loaded = m2.MeepChooser.from_pretrained(tmp_path / "model", model=make_model(tokenizer))
+    data = write(tmp_path / "test.jsonl", rows(6))
+    answers = tmp_path / "scored" / _choice.ANSWERS
+    seen = []
+
+    def progress(done, counts):
+        # The answer of each row is in the file when its progress is reported
+        seen.append((done, sum(c["of"] for c in counts.values()), len(answers.read_text().splitlines())))
+
+    scores = loaded.score(data, tmp_path / "scored", progress)
+    assert seen == [(n, n, n) for n in range(1, 7)]
+    assert sum(c["of"] for c in scores.values()) == 6
+
+
+def test_a_stopped_scoring_goes_on_from_the_answers_it_wrote(tokenizer, tmp_path):
+    _choice.save(chooser_of(tokenizer, per_pass=None), tmp_path / "model",
+                 {"head": "set", "set_layers": 1, "none_output": False, "model": "unused", "method": "lora",
+                  "candidates_per_pass": None}, tokenizer)
+    loaded = m2.MeepChooser.from_pretrained(tmp_path / "model", model=make_model(tokenizer))
+    data = write(tmp_path / "test.jsonl", rows(6))
+    whole = loaded.score(data, tmp_path / "whole")
+    lines = (tmp_path / "whole" / _choice.ANSWERS).read_text().splitlines()
+    (tmp_path / "stopped").mkdir()
+    # Four answers written, the fifth cut short by the stop
+    (tmp_path / "stopped" / _choice.ANSWERS).write_text("\n".join(lines[:4]) + "\n" + lines[4][:10])
+    done = []
+    assert loaded.score(data, tmp_path / "stopped", lambda n, _: done.append(n)) == whole
+    assert done == [5, 6]
+    assert (tmp_path / "stopped" / _choice.ANSWERS).read_text().splitlines() == lines
+
+
+def test_a_folder_with_another_datas_answers_is_refused(tokenizer, tmp_path):
+    _choice.save(chooser_of(tokenizer, per_pass=None), tmp_path / "model",
+                 {"head": "set", "set_layers": 1, "none_output": False, "model": "unused", "method": "lora",
+                  "candidates_per_pass": None}, tokenizer)
+    loaded = m2.MeepChooser.from_pretrained(tmp_path / "model", model=make_model(tokenizer))
+    data = write(tmp_path / "test.jsonl", rows(2))
+    (tmp_path / "scored").mkdir()
+    (tmp_path / "scored" / _choice.ANSWERS).write_text("\n".join(
+        json.dumps({"group": "elsewhere", "chosen": 0, "probability": 1.0, "right": True, "probabilities": [1.0]})
+        for _ in range(3)) + "\n")
+    with pytest.raises(ValueError, match="another data's"):
+        loaded.score(data, tmp_path / "scored")
+
+
 def test_a_folder_without_a_choice_model_is_refused(tmp_path):
     with pytest.raises(FileNotFoundError, match="not a folder a choice training saved"):
         m2.MeepChooser.from_pretrained(tmp_path)

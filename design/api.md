@@ -153,6 +153,19 @@ steps: 1000
 The plan and the result are data too (`plan.to_dict()`), so a platform can show
 them.
 
+### Long work shows its results as it goes
+
+Every part of Meep² that can run longer than a few minutes (a training, a
+milestone, a scoring, a preprocessing) follows two rules from its first version:
+
+- It reports its results so far while it runs, not only a count: a training
+  its loss at each step, a milestone or a scoring the share right so far,
+  overall and by group. Whoever waits can tell early whether the wait is
+  worth it.
+- It keeps what it has done as it goes: a checkpoint, or each answer written
+  when it is found. A run stopped by a failure, a power cut or a person goes
+  on from there, and loses only the work since the last thing it kept.
+
 ## What changes
 
 - New: `m2.TrainingJob`, `m2.Recipe`, `m2.Overrides`, the plan and the result, the

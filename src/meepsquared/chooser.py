@@ -91,19 +91,79 @@ class MeepChooser:
 
     def score(self, data, output=None, progress=None) -> dict:
         """{group: {"right", "of"}}: how many questions' top candidate is a right one, by the rows' "group" ("all"
-        when they have none). Each row needs "right". With output, a folder: each row's answer in answers.jsonl
-        ({"group", "chosen", "probability", "right", "probabilities"}, as a milestone's) and the counts in
-        scores.json. progress is called after each row with the number answered."""
+        when they have none). Each row needs "right". With output, a folder: each row's answer is added to
+        answers.jsonl ({"group", "chosen", "probability", "right", "probabilities"}, as a milestone's) as soon as it
+        is found, and the counts go to scores.json at the end. A folder whose answers.jsonl holds the answers of the
+        first rows of the same data goes on from the next row: a stopped scoring loses no answer. progress is
+        called after each row with the number answered and the counts so far, as the result."""
         rows = self._encoded(data, right=True)
-        found = _choice.answer(self.chooser, rows, None if progress is None else lambda done, _: progress(done))
-        scores = _choice.score(rows, found)
-        if output is not None:
-            folder = Path(output)
+        folder = Path(output) if output is not None else None
+        kept = []
+        if folder is not None:
             folder.mkdir(parents=True, exist_ok=True)
-            with (folder / _choice.ANSWERS).open("w") as f:
-                for row, (best, probability, each) in zip(rows, found):
-                    f.write(json.dumps({"group": row.get("group") or _choice.GROUP, "chosen": best,
-                                        "probability": round(probability, 6), "right": bool(row["right"][best]),
-                                        "probabilities": [round(x, 6) for x in each]}) + "\n")
+            kept = _kept_answers(folder / _choice.ANSWERS, rows)
+        counts = {}
+        for row, answer in zip(rows, kept):
+            _count(counts, row, answer["right"])
+        sink = (folder / _choice.ANSWERS).open("a") if folder is not None else None
+        try:
+            for done, row in enumerate(rows[len(kept):], start=len(kept) + 1):
+                (best, probability, each), = _choice.answer(self.chooser, [row])
+                right = bool(row["right"][best])
+                _count(counts, row, right)
+                if sink is not None:
+                    sink.write(json.dumps({"group": _group(row), "chosen": best, "probability": round(probability, 6),
+                                           "right": right, "probabilities": [round(x, 6) for x in each]}) + "\n")
+                    sink.flush()
+                if progress is not None:
+                    progress(done, dict(sorted(counts.items())))
+        finally:
+            if sink is not None:
+                sink.close()
+        scores = dict(sorted(counts.items()))
+        if folder is not None:
             (folder / SCORES).write_text(json.dumps(scores, indent=1))
         return scores
+
+
+def progress_text(counts: dict) -> str:
+    """Counts so far ({group: {"right", "of"}}) as text: the share right overall, then by group, as
+    "<all> % (<group> <share> %, ...)"."""
+    right = sum(c["right"] for c in counts.values())
+    total = sum(c["of"] for c in counts.values())
+    if total == 0:
+        return "no row answered"
+    each = ", ".join(f"{g} {c['right'] / c['of']:.1%}" for g, c in sorted(counts.items()))
+    return f"{right / total:.1%} ({each})"
+
+
+def _group(row) -> str:
+    return row.get("group") or _choice.GROUP
+
+
+def _count(counts: dict, row, right: bool) -> None:
+    c = counts.setdefault(_group(row), {"right": 0, "of": 0})
+    c["right"] += int(right)
+    c["of"] += 1
+
+
+def _kept_answers(path: Path, rows: list) -> list:
+    """The answers an earlier scoring into the same folder wrote, row by row from the first; a last line cut short
+    by a stop is dropped from the file. An answer that does not fit its row (another group, or more answers than
+    rows) is an error: the folder holds the answers of other data."""
+    if not path.is_file():
+        return []
+    lines = path.read_text().split("\n")
+    kept = []
+    for line in lines[:-1]:
+        kept.append(json.loads(line))
+    if lines[-1].strip():
+        # The file ends without a line end: its last line was being written when the scoring stopped
+        path.write_text("".join(line + "\n" for line in lines[:-1]))
+    if len(kept) > len(rows):
+        raise ValueError(f"{path} holds {len(kept)} answers, more than the {len(rows)} rows: it is another data's")
+    for i, (row, answer) in enumerate(zip(rows, kept)):
+        if answer["group"] != _group(row) or answer["right"] != bool(row["right"][answer["chosen"]]):
+            raise ValueError(f"{path}: answer {i + 1} does not fit row {i + 1} of the data: the folder holds "
+                             "another data's answers")
+    return kept

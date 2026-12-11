@@ -24,6 +24,7 @@ paths in it (data, reward files) are read from the current directory.
 import argparse
 import json
 import sys
+import time
 import traceback
 from typing import Optional
 
@@ -91,10 +92,18 @@ def _preprocess(args) -> int:
 
 
 def _score(args) -> int:
-    from meepsquared.chooser import MeepChooser
+    from meepsquared.chooser import MeepChooser, progress_text
 
     chooser = MeepChooser.from_pretrained(args.folder, model=args.model)
-    scores = chooser.score(args.data, args.output)
+    began = time.time()
+
+    def progress(done, counts):
+        # Every 100 rows, the share right so far, overall and by group; on stderr, so --json's stdout stays one line
+        if done % 100 == 0:
+            print(f"meepsquared: {done} answered, {time.time() - began:.0f} s; right so far: "
+                  f"{progress_text(counts)}", file=sys.stderr, flush=True)
+
+    scores = chooser.score(args.data, args.output, progress)
     if args.json:
         print(json.dumps(scores), flush=True)
     else:
