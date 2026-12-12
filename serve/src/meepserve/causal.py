@@ -162,6 +162,73 @@ class CausalBase:
             cache = out.past_key_values
             return torch.cat([self._suffix(decoder, cache, len(shared), group) for group in groups(own, per_pass)])
 
+    def many_candidate_states(self, adapter: Optional[str], questions: list, per_pass: Optional[int]) -> list:
+        """candidate_states of many questions ((shared, own) each), read in packs as Meep²'s choice training reads
+        them (meepsquared._choice.pack_leaves): the shared texts of a pack's questions left-padded and read in one
+        pass with the cache on, then the candidates of several questions in each pass, a question's candidates one
+        after another in its row of the cache, each seeing only the shared text and itself. A pack and a pass hold
+        at most PASS_TOKENS padded tokens; per_pass caps a question's candidates in a pass. One tensor per
+        question, its candidates' states in their order."""
+        found = [None] * len(questions)
+        with self.reading(adapter) as decoder:
+            for pack in packs([shared for shared, _ in questions], PASS_TOKENS):
+                states = self._pack(decoder, [questions[i] for i in pack], per_pass)
+                for i, read in zip(pack, states):
+                    found[i] = read
+        return found
+
+    def _pack(self, decoder, questions: list, per_pass: Optional[int]) -> list:
+        device = self.device
+        pad_id = self.tokenizer.pad_token_id
+        lengths = [len(shared) for shared, _ in questions]
+        longest = max(lengths)
+        pads = [longest - n for n in lengths]
+        x = torch.tensor([[pad_id] * p + shared for p, (shared, _) in zip(pads, questions)], device=device)
+        m = torch.tensor([[0] * p + [1] * n for p, n in zip(pads, lengths)], device=device)
+        position = torch.tensor([[0] * p + list(range(n)) for p, n in zip(pads, lengths)], device=device)
+        cache = decoder(input_ids=x, attention_mask=m, position_ids=position, use_cache=True).past_key_values
+        found = {}
+        for group in candidate_passes([own for _, own in questions], longest, per_pass, PASS_TOKENS):
+            states = self._pass(decoder, cache, pads, lengths, longest, questions, group)
+            i = 0
+            for q, chunk in group:
+                for k in chunk:
+                    found[(q, k)] = states[i]
+                    i += 1
+        return [torch.stack([found[(q, k)] for k in range(len(own))]) for q, (_, own) in enumerate(questions)]
+
+    def _pass(self, decoder, cache, pads: list, lengths: list, longest: int, questions: list,
+              group: list) -> torch.Tensor:
+        """The last states of the candidates of `group` ((question, candidates' indices) each), each question's
+        candidates read one after another after its row of the shared cache, in the group's order."""
+        device = self.device
+        rows = [q for q, _ in group]
+        c = copy.copy(cache)
+        c.layers = [copy.copy(layer) for layer in cache.layers]
+        c.batch_select_indices(torch.tensor(rows, device=device))
+        tokens, segments, relatives, ends = [], [], [], []
+        for q, chunk in group:
+            t, sg, rl = [], [], []
+            for i, k in enumerate(chunk):
+                own = questions[q][1][k]
+                t += own
+                sg += [i] * len(own)
+                rl += list(range(len(own)))
+                ends.append((len(tokens), len(t) - 1))
+            tokens.append(t)
+            segments.append(sg)
+            relatives.append(rl)
+        width = max(map(len, tokens))
+        pad_id = self.tokenizer.pad_token_id
+        x = torch.tensor([t + [pad_id] * (width - len(t)) for t in tokens], device=device)
+        segment = torch.tensor([sg + [-1] * (width - len(sg)) for sg in segments], device=device)
+        relative = torch.tensor([rl + [0] * (width - len(rl)) for rl in relatives], device=device)
+        position = torch.tensor([[lengths[q]] * width for q in rows], device=device) + relative
+        masks = pass_masks(decoder.config, pads, lengths, longest, rows, segment, relative)
+        h = decoder(input_ids=x, attention_mask=masks, position_ids=position, past_key_values=c,
+                    use_cache=True).last_hidden_state
+        return h[torch.tensor([r for r, _ in ends], device=device), torch.tensor([e for _, e in ends], device=device)]
+
     @contextlib.contextmanager
     def reading(self, name: Optional[str]):
         """While inside: the adapter `name` active (None: the base alone, every adapter off), no gradients, and
@@ -197,3 +264,85 @@ def groups(own: list, per_pass: Optional[int]) -> list:
     if group:
         found.append(group)
     return found
+
+
+def packs(shared: list, pass_tokens: int) -> list:
+    """The questions, by their shared texts' tokens, in packs read together, as lists of their indices: taken in
+    order of their shared texts' length, longest first, each pack as many as fit in pass_tokens once left-padded to
+    its longest; a question longer than pass_tokens is a pack alone (meepsquared._choice.packs)."""
+    order = sorted(range(len(shared)), key=lambda i: -len(shared[i]))
+    found = []
+    for i in order:
+        if found and (len(found[-1]) + 1) * len(shared[found[-1][0]]) <= pass_tokens:
+            found[-1].append(i)
+        else:
+            found.append([i])
+    return found
+
+
+def candidate_passes(owns: list, longest: int, per_pass: Optional[int], pass_tokens: int) -> list:
+    """The candidates of a pack's questions in passes (meepsquared._choice.candidate_passes). owns: each question's
+    candidates' own tokens; longest: the pack's longest shared text. A pass is a list of (question, its candidates'
+    indices); it holds len(pass) x (longest + its longest question's candidate tokens) tokens, at most pass_tokens,
+    and at most per_pass candidates of a question (None: no limit). A question's candidates are taken in order, as
+    many together as fit; a candidate that does not fit with any other is read alone."""
+    found, current, width = [], [], 0
+    for q, question in enumerate(owns):
+        chunks, chunk, tokens = [], [], 0
+        for c, own in enumerate(question):
+            if chunk and ((per_pass is not None and len(chunk) >= per_pass)
+                          or longest + tokens + len(own) > pass_tokens):
+                chunks.append((chunk, tokens))
+                chunk, tokens = [], 0
+            chunk.append(c)
+            tokens += len(own)
+        chunks.append((chunk, tokens))
+        for chunk, tokens in chunks:
+            if current and (len(current) + 1) * (longest + max(width, tokens)) <= pass_tokens:
+                current.append((q, chunk))
+                width = max(width, tokens)
+            else:
+                if current:
+                    found.append(current)
+                current, width = [(q, chunk)], tokens
+    found.append(current)
+    return found
+
+
+def pass_masks(config, pads: list, lengths: list, longest: int, rows: list, segment, relative):
+    """The attention masks of a candidate pass, True where a query may attend (meepsquared's ChoiceModel._masks): the
+    query's row of the shared cache, and the tokens of its own candidate up to itself; by layer type when the decoder
+    has several (full and sliding attention), else one. rows: the pass's questions; segment and relative: each
+    query's candidate within its row (-1 for padding) and its index in that candidate."""
+    device = segment.device
+    real = segment >= 0
+    pad = torch.tensor([pads[b] for b in rows], device=device)
+    length = torch.tensor([lengths[b] for b in rows], device=device)
+    width = segment.shape[1]
+    own = ((segment[:, :, None] == segment[:, None, :]) & (relative[:, None, :] <= relative[:, :, None])
+           & real[:, :, None])
+    # A padding query attends to itself, so that no row of the attention is empty
+    own = own | (torch.eye(width, dtype=torch.bool, device=device)[None] & ~real[:, :, None])
+    index = torch.arange(longest, device=device)
+    full = torch.cat([(index[None, None, :] >= pad[:, None, None]) & real[:, :, None], own], dim=-1)[:, None]
+    kinds = getattr(config, "layer_types", None)
+    if not kinds:
+        return full
+    masks = {}
+    for kind in set(kinds):
+        if kind == "full_attention":
+            masks[kind] = full
+        elif kind == "sliding_attention":
+            window = config.sliding_window
+            kept = min(longest, window - 1)
+            # The real position of each cached key the sliding layer kept, the last `kept` of the shared texts
+            position = longest - kept + torch.arange(kept, device=device)[None, :] - pad[:, None]
+            query = length[:, None] + relative
+            shared = ((position[:, None, :] >= 0) & (position[:, None, :] > query[:, :, None] - window)
+                      & real[:, :, None])
+            near = own & ((relative[:, :, None] - relative[:, None, :] < window) | ~real[:, :, None])
+            masks[kind] = torch.cat([shared, near], dim=-1)[:, None]
+        else:
+            raise PartError(f"the decoder has layers of the kind {kind!r}, which a choice reading does not mask: it "
+                            "masks full_attention and sliding_attention")
+    return masks

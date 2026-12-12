@@ -121,6 +121,22 @@ def test_an_adapter_that_names_its_layers_in_full_is_on_those_layers_only(causal
     assert [sum(a["probabilities"]) for a in answers] == pytest.approx([1.0, 1.0], abs=1e-5)
 
 
+@pytest.mark.parametrize("pass_tokens", [16384, 12])
+def test_questions_read_in_packs_give_the_states_of_each_read_alone(causal, tmp_path, monkeypatch, pass_tokens):
+    from meepserve import causal as engine
+    from meepserve.choice import encode
+
+    monkeypatch.setattr(engine, "PASS_TOKENS", pass_tokens)
+    part = meepserve.load(write_part(tmp_path / "p", causal, per_pass=None), causal, device="cpu")
+    questions = QUESTIONS + [{"prompt": "who is it", "candidates": ["a", "the hare runs fast", "none"]}]
+    encoded = [encode(part.engine.tokenizer, q["prompt"], q["candidates"]) for q in questions]
+    packed = part.engine.many_candidate_states(part.adapter, encoded, None)
+    for (shared, own), read in zip(encoded, packed):
+        alone = part.engine.candidate_states(part.adapter, shared, own, None)
+        assert read.shape == alone.shape
+        assert torch.allclose(read.float(), alone.float(), atol=3e-2)
+
+
 def test_the_adapter_changes_the_reading(causal, tmp_path):
     zero = write_part(tmp_path / "zero", causal, seed=1,
                       adapter_edit=lambda s: [v.zero_() for k, v in s.items() if "lora_B" in k])
