@@ -46,8 +46,10 @@ def causal(tmp_path_factory):
 
 
 def write_part(folder, base, seed=1, head="set", set_layers=1, none_output=False, method="lora", weights="bf16",
-               per_pass=2, adapter_edit=None, head_edit=None):
-    """A choice part in format 1, with a random LoRA adapter (its B not 0, so that it changes the reading) and head."""
+               per_pass=2, adapter_edit=None, head_edit=None, layers=None):
+    """A choice part in format 1, with a random LoRA adapter (its B not 0, so that it changes the reading) and head.
+    With `layers`, the adapter is on those layers only, and its config names its layers in full, as Meep² saves an
+    adapter on some of the layers."""
     from peft import LoraConfig, get_peft_model
     from peft.utils import get_peft_model_state_dict
     from safetensors.torch import save_file
@@ -60,14 +62,15 @@ def write_part(folder, base, seed=1, head="set", set_layers=1, none_output=False
     folder.mkdir(parents=True, exist_ok=True)
     model = AutoModelForCausalLM.from_pretrained(base, dtype=torch.bfloat16)
     targets = [n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear)
-               and n.rsplit(".", 1)[-1] in TARGETS and not any(t in n for t in TOWERS)]
+               and n.rsplit(".", 1)[-1] in TARGETS and not any(t in n for t in TOWERS)
+               and (layers is None or any(f".layers.{i}." in n for i in layers))]
     peft = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, target_modules=targets, task_type="CAUSAL_LM"))
     state = {k: torch.randn_like(v) * 0.2 for k, v in get_peft_model_state_dict(peft).items()}
     if adapter_edit is not None:
         adapter_edit(state)
     save_file(state, str(folder / "adapter_model.safetensors"))
     (folder / "adapter_config.json").write_text(json.dumps({
-        "peft_type": "LORA", "r": 4, "lora_alpha": 8, "target_modules": TARGETS, "use_dora": False,
+        "peft_type": "LORA", "r": 4, "lora_alpha": 8, "target_modules": TARGETS if layers is None else targets, "use_dora": False,
         "use_rslora": False, "rank_pattern": {}, "alpha_pattern": {}}))
     module = build_head(HIDDEN, head, set_layers, none_output)
     for p in module.parameters():
@@ -106,6 +109,16 @@ def test_answers_as_the_whole_reading(causal, tmp_path):
         assert answer["chosen"] == max(range(len(p)), key=p.__getitem__)
         assert answer["probability"] == pytest.approx(p[answer["chosen"]])
         assert p == pytest.approx(whole_reading(part, question), abs=2e-2)
+
+
+def test_an_adapter_that_names_its_layers_in_full_is_on_those_layers_only(causal, tmp_path):
+    folder = write_part(tmp_path / "p", causal, layers=[1])
+    named = json.loads((folder / "adapter_config.json").read_text())["target_modules"]
+    assert len(named) == len(TARGETS) and all(".layers.1." in n for n in named)
+    part = meepserve.load(folder, causal, device="cpu")
+    assert part.engine.targets(named) == named
+    answers = part.answer({"questions": QUESTIONS})["answers"]
+    assert [sum(a["probabilities"]) for a in answers] == pytest.approx([1.0, 1.0], abs=1e-5)
 
 
 def test_the_adapter_changes_the_reading(causal, tmp_path):

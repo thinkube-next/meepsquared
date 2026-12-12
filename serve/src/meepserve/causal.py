@@ -81,15 +81,16 @@ class CausalBase:
         return model.get_decoder()
 
     def targets(self, names: list) -> list:
-        """The full names of the linear layers named one of `names`, outside the vision, audio and image modules. A
-        layer that holds adapters already is named as it was before PEFT wrapped it (its linear layer is then its
-        base_layer)."""
+        """The full names of the linear layers `names` names, outside the vision, audio and image modules. As in
+        PEFT's target_modules, a name is a layer's whole name or the end of it after a dot: k_proj names every
+        k_proj layer, model.language_model.layers.1.self_attn.k_proj names one. A layer that holds adapters already
+        is named as it was before PEFT wrapped it (its linear layer is then its base_layer)."""
         found = []
         for n, m in self.model.named_modules():
             if not isinstance(m, nn.Linear):
                 continue
             n = n.removesuffix(".base_layer")
-            if n.rsplit(".", 1)[-1] in names and not any(tower in n for tower in TOWERS):
+            if any(n == k or n.endswith("." + k) for k in names) and not any(tower in n for tower in TOWERS):
                 found.append(n)
         return found
 
