@@ -120,8 +120,21 @@ def test_the_adapter_changes_the_reading(causal, tmp_path):
 def test_candidates_per_pass_does_not_change_the_answer(causal, tmp_path):
     one = meepserve.load(write_part(tmp_path / "one", causal, per_pass=1), causal, device="cpu")
     many = meepserve.load(write_part(tmp_path / "many", causal, per_pass=8), causal, device="cpu")
-    for a, b in zip(one.answer({"questions": QUESTIONS})["answers"], many.answer({"questions": QUESTIONS})["answers"]):
+    # None, as Meep²'s choice training saves it: as many candidates in a pass as its tokens allow
+    by_tokens = meepserve.load(write_part(tmp_path / "tokens", causal, per_pass=None), causal, device="cpu")
+    for a, b, c in zip(one.answer({"questions": QUESTIONS})["answers"], many.answer({"questions": QUESTIONS})["answers"],
+                       by_tokens.answer({"questions": QUESTIONS})["answers"]):
         assert a["probabilities"] == pytest.approx(b["probabilities"], abs=2e-2)
+        assert a["probabilities"] == pytest.approx(c["probabilities"], abs=2e-2)
+
+
+def test_without_candidates_per_pass_a_pass_holds_as_many_as_its_tokens_allow(monkeypatch):
+    from meepserve import causal as engine
+
+    monkeypatch.setattr(engine, "PASS_TOKENS", 10)
+    own = [[1, 2], [3], [4, 5, 6], [7], [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]]
+    assert engine.groups(own, None) == [[[1, 2], [3], [4, 5, 6]], [[7]], [[8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]]]
+    assert engine.groups(own, 2) == [own[0:2], own[2:4], own[4:5]]
 
 
 def test_two_parts_share_a_base(causal, tmp_path):

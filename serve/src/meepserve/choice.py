@@ -9,7 +9,8 @@ training's output folder):
 
 - choice.json: "head" ("set" or "scalar"), "set_layers", "none_output",
   "method" ("qlora" or "lora", the weights the base was trained on) and
-  "candidates_per_pass";
+  "candidates_per_pass" (a whole number, or null: as many as a pass's tokens
+  allow, see meepserve.causal.PASS_TOKENS);
 - adapter_config.json and adapter_model.safetensors: the LoRA adapter, in
   PEFT's format; its r, lora_alpha and target_modules are read, and the
   adapter goes on the language model's linear layers of those names, outside
@@ -198,7 +199,7 @@ def check_question(question, i: int, none_output: bool) -> None:
 class ChoicePart:
     """A choice adapter and head on its engine: answer(request) gives each question's chosen candidate."""
 
-    def __init__(self, adapter: str, head: nn.ModuleDict, per_pass: int, engine):
+    def __init__(self, adapter: str, head: nn.ModuleDict, per_pass: Optional[int], engine):
         self.adapter, self.head, self.per_pass, self.engine = adapter, head, per_pass, engine
         self.none_output = "none_output" in head
 
@@ -281,9 +282,10 @@ def load(folder: Path, contract: dict, engine) -> ChoicePart:
                         f"weights {engine.weights}")
     kind, set_layers, per_pass = config.get("head"), config.get("set_layers", 1), config.get("candidates_per_pass")
     none_output = config.get("none_output", False)
-    if not _whole(set_layers) or not _whole(per_pass) or per_pass < 1 or not isinstance(none_output, bool):
-        raise PartError(f"{folder}/{CONFIG_FILE}: 'set_layers' and 'candidates_per_pass' are whole numbers, "
-                        f"candidates_per_pass 1 or more, and 'none_output' true or false")
+    if (not _whole(set_layers) or (per_pass is not None and (not _whole(per_pass) or per_pass < 1))
+            or not isinstance(none_output, bool)):
+        raise PartError(f"{folder}/{CONFIG_FILE}: 'set_layers' is a whole number, 'candidates_per_pass' a whole "
+                        f"number 1 or more or null, and 'none_output' true or false")
     adapter_config = json.loads((folder / ADAPTER_CONFIG).read_text())
     if adapter_config.get("peft_type") != "LORA" or adapter_config.get("use_dora") or adapter_config.get(
             "use_rslora"):

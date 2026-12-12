@@ -28,6 +28,9 @@ from torch import nn
 from meepserve import PartError
 
 WEIGHTS = ("nf4", "bf16")
+# The tokens a pass of candidates holds when a part gives no candidates per pass: its candidates, right-padded to
+# the longest of them, as many together as fit (Meep²'s choice training reads them so, with the same default)
+PASS_TOKENS = 16384
 # The modules of a multimodal base a choice adapter leaves out (their names contain one of these)
 TOWERS = ("vision", "audio", "image")
 
@@ -148,14 +151,15 @@ class CausalBase:
         return h[torch.arange(len(own), device=self.device), torch.tensor([len(o) - 1 for o in own],
                                                                            device=self.device)]
 
-    def candidate_states(self, adapter: Optional[str], shared: list, own: list, per_pass: int) -> torch.Tensor:
+    def candidate_states(self, adapter: Optional[str], shared: list, own: list,
+                         per_pass: Optional[int]) -> torch.Tensor:
         """The last state of each candidate's reading with `adapter`: the shared tokens read once with the cache on,
-        the cache copied for each group of per_pass candidates, read after it right-padded."""
+        the cache copied for each group of candidates, read after it right-padded. A group is per_pass candidates,
+        or with per_pass None as many as fit in PASS_TOKENS once padded to the longest (one at least)."""
         with self.reading(adapter) as decoder:
             out = decoder(input_ids=torch.tensor([shared], device=self.device), use_cache=True)
             cache = out.past_key_values
-            return torch.cat([self._suffix(decoder, cache, len(shared), own[s:s + per_pass])
-                              for s in range(0, len(own), per_pass)])
+            return torch.cat([self._suffix(decoder, cache, len(shared), group) for group in groups(own, per_pass)])
 
     @contextlib.contextmanager
     def reading(self, name: Optional[str]):
@@ -174,3 +178,21 @@ class CausalBase:
             p.requires_grad_(False)
         with torch.no_grad(), autocast:
             yield self.decoder()
+
+
+def groups(own: list, per_pass: Optional[int]) -> list:
+    """The candidates' token lists in the order given, cut into the groups read together: per_pass at a time, or
+    with per_pass None as many as fit in PASS_TOKENS once right-padded to the longest of the group."""
+    if per_pass is not None:
+        return [own[s:s + per_pass] for s in range(0, len(own), per_pass)]
+    found, group, width = [], [], 0
+    for tokens in own:
+        wider = max(width, len(tokens))
+        if group and wider * (len(group) + 1) > PASS_TOKENS:
+            found.append(group)
+            group, wider = [], len(tokens)
+        group.append(tokens)
+        width = wider
+    if group:
+        found.append(group)
+    return found
