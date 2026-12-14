@@ -17,9 +17,12 @@ training's output folder):
   the vision, audio and image modules, as the training put it;
 - head.safetensors: the head, every name required and none other allowed.
 
-meepserve.json names the base's weights, which must be the training's:
-"weights" "nf4" for method qlora, "bf16" for method lora (see
-meepserve.causal).
+meepserve.json names the base's weights: the training's, "nf4" for method
+qlora and "bf16" for method lora (see meepserve.causal). A qlora part may also
+name "bf16": its base is then held unpacked, the weights NF4 stands for, which
+reads faster and holds more memory; its answers are close to the training's
+but not the same, so a part served so is measured again. A lora part is not
+served on "nf4", which only loses precision.
 
 A question is read as the training reads it: the chat template is rendered
 with the last user message's content followed by "\\x00" and the generation
@@ -56,6 +59,9 @@ ADAPTER_CONFIG, ADAPTER_FILE = "adapter_config.json", "adapter_model.safetensors
 HEADS = ("set", "scalar")
 # The weights of the base each training method trained on
 METHOD_WEIGHTS = {"qlora": "nf4", "lora": "bf16"}
+# The weights a part of each method may be served on: its training's, and for qlora also the unpacked weights NF4
+# stands for
+SERVED_WEIGHTS = {"qlora": ("nf4", "bf16"), "lora": ("bf16",)}
 # The marker the last user message's content ends with when the chat template is rendered
 MARKER = "\x00"
 # The set head's width and attention heads, as Meep² builds it
@@ -269,17 +275,18 @@ def load(folder: Path, contract: dict, engine) -> ChoicePart:
     method = config.get("method")
     if method not in METHOD_WEIGHTS:
         raise PartError(f"{folder}/{CONFIG_FILE}: 'method' is one of {sorted(METHOD_WEIGHTS)}, not {method!r}")
-    if contract.get("weights") != METHOD_WEIGHTS[method]:
-        raise PartError(f"{folder}: trained with method {method}, on weights {METHOD_WEIGHTS[method]}, and "
-                        f"{CONTRACT} names the weights {contract.get('weights')!r}")
+    if contract.get("weights") not in SERVED_WEIGHTS[method]:
+        raise PartError(f"{folder}: trained with method {method}, on weights {METHOD_WEIGHTS[method]}, which is "
+                        f"served on {' or '.join(SERVED_WEIGHTS[method])}, and {CONTRACT} names the weights "
+                        f"{contract.get('weights')!r}")
     from meepserve import engine_name
 
     if engine.name != engine_name(contract):
         raise PartError(f"{folder}: {CONTRACT} names the engine {engine_name(contract)}, and the base is held by the "
                         f"{engine.name} engine")
-    if engine.weights != METHOD_WEIGHTS[method]:
-        raise PartError(f"{folder}: trained on weights {METHOD_WEIGHTS[method]}, and the engine holds the base with "
-                        f"weights {engine.weights}")
+    if engine.weights != contract["weights"]:
+        raise PartError(f"{folder}: {CONTRACT} names the weights {contract['weights']}, and the engine holds the base "
+                        f"with weights {engine.weights}")
     kind, set_layers, per_pass = config.get("head"), config.get("set_layers", 1), config.get("candidates_per_pass")
     none_output = config.get("none_output", False)
     if (not _whole(set_layers) or (per_pass is not None and (not _whole(per_pass) or per_pass < 1))

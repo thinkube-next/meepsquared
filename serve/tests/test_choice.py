@@ -209,9 +209,15 @@ def test_refusals(causal, tmp_path):
             part.answer(request)
 
 
+def test_a_qlora_part_is_served_on_the_unpacked_base_when_its_contract_says_so(causal, tmp_path):
+    part = meepserve.load(write_part(tmp_path / "q", causal, method="qlora", weights="bf16"), causal, device="cpu")
+    answers = part.answer({"questions": [QUESTIONS[0]]})["answers"]
+    assert len(answers[0]["probabilities"]) == len(QUESTIONS[0]["candidates"])
+
+
 def test_load_refusals(causal, tmp_path):
-    with pytest.raises(PartError, match="names the weights"):
-        meepserve.load(write_part(tmp_path / "w", causal, method="qlora", weights="bf16"), causal, device="cpu")
+    with pytest.raises(PartError, match="served on bf16, and meepserve.json names the weights 'nf4'"):
+        meepserve.load(write_part(tmp_path / "w", causal, method="lora", weights="nf4"), causal, device="cpu")
     with pytest.raises(PartError, match="does not fit the base"):
         meepserve.load(write_part(tmp_path / "k", causal,
                                   adapter_edit=lambda s: s.pop(sorted(s)[0])), causal, device="cpu")
