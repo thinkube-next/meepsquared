@@ -31,6 +31,10 @@ WEIGHTS = ("nf4", "bf16")
 # The tokens a pass of candidates holds when a part gives no candidates per pass: its candidates, right-padded to
 # the longest of them, as many together as fit (Meep²'s choice training reads them so, with the same default)
 PASS_TOKENS = 16384
+# The candidate tokens in one row of a candidate pass, at most (a candidate longer than this is a row alone). A
+# candidate attends only to the shared text and itself, but attention is computed between all the tokens of a row,
+# so its cost grows with the square of the row: short rows compute less of what the mask discards
+ROW_TOKENS = 512
 # The modules of a multimodal base a choice adapter leaves out (their names contain one of these)
 TOWERS = ("vision", "audio", "image")
 
@@ -167,8 +171,9 @@ class CausalBase:
         them (meepsquared._choice.pack_leaves): the shared texts of a pack's questions left-padded and read in one
         pass with the cache on, then the candidates of several questions in each pass, a question's candidates one
         after another in its row of the cache, each seeing only the shared text and itself. A pack and a pass hold
-        at most PASS_TOKENS padded tokens; per_pass caps a question's candidates in a pass. One tensor per
-        question, its candidates' states in their order."""
+        at most PASS_TOKENS padded tokens; a question's candidates are in rows of at most ROW_TOKENS tokens and
+        per_pass candidates, each row after a copy of the question's row of the cache. One tensor per question, its
+        candidates' states in their order."""
         found = [None] * len(questions)
         with self.reading(adapter) as decoder:
             for pack in packs([shared for shared, _ in questions], PASS_TOKENS):
@@ -188,7 +193,7 @@ class CausalBase:
         position = torch.tensor([[0] * p + list(range(n)) for p, n in zip(pads, lengths)], device=device)
         cache = decoder(input_ids=x, attention_mask=m, position_ids=position, use_cache=True).past_key_values
         found = {}
-        for group in candidate_passes([own for _, own in questions], longest, per_pass, PASS_TOKENS):
+        for group in candidate_passes([own for _, own in questions], longest, per_pass, PASS_TOKENS, ROW_TOKENS):
             states = self._pass(decoder, cache, pads, lengths, longest, questions, group)
             i = 0
             for q, chunk in group:
@@ -280,31 +285,35 @@ def packs(shared: list, pass_tokens: int) -> list:
     return found
 
 
-def candidate_passes(owns: list, longest: int, per_pass: Optional[int], pass_tokens: int) -> list:
-    """The candidates of a pack's questions in passes (meepsquared._choice.candidate_passes). owns: each question's
-    candidates' own tokens; longest: the pack's longest shared text. A pass is a list of (question, its candidates'
-    indices); it holds len(pass) x (longest + its longest question's candidate tokens) tokens, at most pass_tokens,
-    and at most per_pass candidates of a question (None: no limit). A question's candidates are taken in order, as
-    many together as fit; a candidate that does not fit with any other is read alone."""
-    found, current, width = [], [], 0
+def candidate_passes(owns: list, longest: int, per_pass: Optional[int], pass_tokens: int, row_tokens: int) -> list:
+    """The candidates of a pack's questions in passes. owns: each question's candidates' own tokens; longest: the
+    pack's longest shared text. A question's candidates are cut, in their order, into rows of at most row_tokens
+    tokens and per_pass candidates (None: no limit); a candidate longer than row_tokens is a row alone. A pass is a
+    list of rows, (question, its candidates' indices) each; it holds len(pass) x (longest + its longest row's
+    tokens) tokens, at most pass_tokens (a row that does not fit with any other is a pass alone). The rows are
+    taken longest first, so that those of a pass are of like length and little of it is padding; a question's rows
+    may be in several passes. Meep²'s choice training (meepsquared._choice.candidate_passes) reads a question's
+    candidates in one row; the states are the same, as each candidate sees only the shared text and itself."""
+    rows = []
     for q, question in enumerate(owns):
-        chunks, chunk, tokens = [], [], 0
+        chunk, tokens = [], 0
         for c, own in enumerate(question):
             if chunk and ((per_pass is not None and len(chunk) >= per_pass)
-                          or longest + tokens + len(own) > pass_tokens):
-                chunks.append((chunk, tokens))
+                          or tokens + len(own) > min(row_tokens, pass_tokens - longest)):
+                rows.append((q, chunk, tokens))
                 chunk, tokens = [], 0
             chunk.append(c)
             tokens += len(own)
-        chunks.append((chunk, tokens))
-        for chunk, tokens in chunks:
-            if current and (len(current) + 1) * (longest + max(width, tokens)) <= pass_tokens:
-                current.append((q, chunk))
-                width = max(width, tokens)
-            else:
-                if current:
-                    found.append(current)
-                current, width = [(q, chunk)], tokens
+        rows.append((q, chunk, tokens))
+    rows.sort(key=lambda row: -row[2])
+    found, current, width = [], [], 0
+    for q, chunk, tokens in rows:
+        if current and (len(current) + 1) * (longest + width) <= pass_tokens:
+            current.append((q, chunk))
+        else:
+            if current:
+                found.append(current)
+            current, width = [(q, chunk)], tokens
     found.append(current)
     return found
 

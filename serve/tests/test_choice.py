@@ -121,12 +121,14 @@ def test_an_adapter_that_names_its_layers_in_full_is_on_those_layers_only(causal
     assert [sum(a["probabilities"]) for a in answers] == pytest.approx([1.0, 1.0], abs=1e-5)
 
 
-@pytest.mark.parametrize("pass_tokens", [16384, 12])
-def test_questions_read_in_packs_give_the_states_of_each_read_alone(causal, tmp_path, monkeypatch, pass_tokens):
+@pytest.mark.parametrize("pass_tokens, row_tokens", [(16384, 512), (12, 512), (16384, 3), (40, 1)])
+def test_questions_read_in_packs_give_the_states_of_each_read_alone(causal, tmp_path, monkeypatch, pass_tokens,
+                                                                    row_tokens):
     from meepserve import causal as engine
     from meepserve.choice import encode
 
     monkeypatch.setattr(engine, "PASS_TOKENS", pass_tokens)
+    monkeypatch.setattr(engine, "ROW_TOKENS", row_tokens)
     part = meepserve.load(write_part(tmp_path / "p", causal, per_pass=None), causal, device="cpu")
     questions = QUESTIONS + [{"prompt": "who is it", "candidates": ["a", "the hare runs fast", "none"]}]
     encoded = [encode(part.engine.tokenizer, q["prompt"], q["candidates"]) for q in questions]
@@ -164,6 +166,19 @@ def test_without_candidates_per_pass_a_pass_holds_as_many_as_its_tokens_allow(mo
     own = [[1, 2], [3], [4, 5, 6], [7], [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]]
     assert engine.groups(own, None) == [[[1, 2], [3], [4, 5, 6]], [[7]], [[8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]]]
     assert engine.groups(own, 2) == [own[0:2], own[2:4], own[4:5]]
+
+
+def test_a_questions_candidates_are_read_in_short_rows_of_like_length():
+    from meepserve.causal import candidate_passes
+
+    owns = [[[0] * 3, [0] * 3, [0] * 2, [0] * 9], [[0] * 4, [0] * 1]]
+    # Rows of at most 6 tokens: question 0 gives [0, 1], [2] and [3] (longer than a row, alone), question 1 gives
+    # [0, 1]; longest first, 2 rows of 5 + 9 tokens fit a pass of 30
+    assert candidate_passes(owns, 5, None, 30, 6) == [[(0, [3]), (0, [0, 1])], [(1, [0, 1]), (0, [2])]]
+    # per_pass caps a row's candidates as well
+    assert candidate_passes(owns, 5, 1, 1000, 6) == [[(0, [3]), (1, [0]), (0, [0]), (0, [1]), (0, [2]), (1, [1])]]
+    # A row never passes what a pass holds after the shared text
+    assert candidate_passes([[[0] * 4, [0] * 4]], 5, None, 10, 512) == [[(0, [0])], [(0, [1])]]
 
 
 def test_two_parts_share_a_base(causal, tmp_path):
