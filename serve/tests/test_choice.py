@@ -216,8 +216,12 @@ def test_a_qlora_part_is_served_on_the_unpacked_base_when_its_contract_says_so(c
 
 
 def test_load_refusals(causal, tmp_path):
+    # An NF4 engine needs a CUDA GPU: the part's own check is reached through an engine on bf16
+    from meepserve.causal import CausalBase
+
     with pytest.raises(PartError, match="served on bf16, and meepserve.json names the weights 'nf4'"):
-        meepserve.load(write_part(tmp_path / "w", causal, method="lora", weights="nf4"), causal, device="cpu")
+        meepserve.load(write_part(tmp_path / "w", causal, method="lora", weights="nf4"),
+                       engine=CausalBase(causal, "bf16", device="cpu"))
     with pytest.raises(PartError, match="does not fit the base"):
         meepserve.load(write_part(tmp_path / "k", causal,
                                   adapter_edit=lambda s: s.pop(sorted(s)[0])), causal, device="cpu")
