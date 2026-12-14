@@ -101,10 +101,13 @@ vLLM and PyTorch must be the same pair: a vLLM wheel is compiled against one PyT
 |===
 | Your PyTorch | The vLLM to install
 
+| PyTorch 2.14 from PyTorch's CUDA 13 index (`torch==2.14.0`, the environment of Meep²'s `Containerfile` and of Thinkube)
+| The wheel of https://github.com/thinkube/tk-vllm-wheels/releases/tag/v0.35.0rc1.dev559-g5799338f2-cu130[tk-vllm-wheels v0.35.0rc1.dev559-g5799338f2-cu130], one per architecture. vLLM's own wheel serves too, except on the DGX Spark: its FlashAttention 2 carries code the GB10's 580 driver refuses ("the provided PTX was compiled with an unsupported toolchain"), and this wheel's carries sm_120 code, which the GB10 runs. Install it before Meep², so that Meep²'s pins are the versions that stay, then `vllm download-kernels` for FlashInfer's prebuilt kernels.
+
 | PyTorch from PyPI or PyTorch's CUDA index (an x86-64 machine, or a DGX Spark with `torch==2.11.0` from the CUDA 13 index)
 | `pip install vllm` on x86-64. On the Spark, the wheel of https://github.com/thinkube/tk-vllm-wheels/releases/tag/v0.23.0[tk-vllm-wheels v0.23.0], built on that PyTorch for the GB10: `pip install <the wheel's URL>`.
 
-| NVIDIA's PyTorch container (`nvcr.io/nvidia/pytorch:26.03-py3`, the environment of Meep²'s `Containerfile` and of Thinkube)
+| NVIDIA's PyTorch container (`nvcr.io/nvidia/pytorch:26.03-py3`)
 | The wheel of https://github.com/thinkube/tk-vllm-wheels/releases/tag/v0.22.1-nv26.03[tk-vllm-wheels v0.22.1-nv26.03], built on the container's own PyTorch, one wheel per architecture (arm64 for the GB10, x86-64 for Turing to Blackwell). The commands are below. A vLLM from PyPI or from the v0.23.0 release fails to import there (`register_opaque_type() got an unexpected keyword argument 'hoist'`).
 |===
 

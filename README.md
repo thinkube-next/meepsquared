@@ -42,7 +42,7 @@ pip install meepsquared
 
 Meep² installs the versions it is tested with: Transformers 5.20.2, TRL 1.16.0, PEFT 0.21.2 and the rest. FlashAttention is optional: without it, Meep² uses PyTorch's own attention, which is slower on Llama-style models.
 
-**With the container**, which has PyTorch 2.11, FlashAttention and Triton built for your GPU by NVIDIA. You need Docker or Podman (replace `docker` with `podman`) and the NVIDIA Container Toolkit, which the DGX Spark already has:
+**With the container**, plain Ubuntu with PyTorch 2.14 and CUDA 13.0, for any NVIDIA GPU, the DGX Spark's GB10 included. You need Docker or Podman (replace `docker` with `podman`) and the NVIDIA Container Toolkit, which the DGX Spark already has:
 
 ```bash
 git clone https://github.com/thinkube/meepsquared
@@ -57,9 +57,9 @@ docker run --rm -it --gpus all -e HF_TOKEN \
   meepsquared meepsquared train job.yaml        # or: meepsquared python train.py
 ```
 
-`HF_TOKEN` is your Hugging Face token, needed for gated models such as Llama; the cache mount keeps downloaded models between runs; the current folder is the container's `/work`, so the trained adapter appears in it. No prebuilt image is published, because NVIDIA's container comes under NVIDIA's license terms.
+`HF_TOKEN` is your Hugging Face token, needed for gated models such as Llama; the cache mount keeps downloaded models between runs; the current folder is the container's `/work`, so the trained adapter appears in it. The image is plain Ubuntu with PyTorch and NVIDIA's CUDA libraries from PyPI; no NVIDIA container image is part of it.
 
-For GRPO with vLLM inside the trainer, vLLM and PyTorch must be the same pair; the [GRPO page](https://thinkube.org/meepsquared/grpo.html#_installing_vllm) says which vLLM goes with which PyTorch, including the wheels built for NVIDIA's container and the DGX Spark.
+For GRPO with vLLM inside the trainer, vLLM and PyTorch must be the same pair; the [GRPO page](https://thinkube.org/meepsquared/grpo.html#_installing_vllm) says which vLLM goes with which PyTorch, including the wheels whose FlashAttention runs on the DGX Spark.
 
 ## Train
 
