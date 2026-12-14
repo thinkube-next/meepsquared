@@ -22,13 +22,13 @@ dependencies = [
     "transformers==5.20.2",
     "trl==1.16.0",
     "peft==0.21.2",
-    "datasets==4.8.4",
+    "datasets==5.2.0",
     "accelerate==1.15.0",
     "liger-kernel==0.8.5",
     "bitsandbytes==0.50.2",
     "flash-linear-attention==0.6.0",
     "fla-core==0.6.0",
-    "requests==2.32.5",
+    "requests==2.34.2",
     "pyyaml==6.0.3",
 ]
 
