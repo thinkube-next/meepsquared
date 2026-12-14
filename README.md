@@ -42,17 +42,17 @@ pip install meepsquared
 
 Meep² installs the versions it is tested with: Transformers 5.20.2, TRL 1.16.0, PEFT 0.21.2 and the rest. FlashAttention is optional: without it, Meep² uses PyTorch's own attention, which is slower on Llama-style models.
 
-**With the container**, plain Ubuntu with PyTorch 2.14 and CUDA 13.0, for any NVIDIA GPU, the DGX Spark's GB10 included. You need Docker or Podman 5.1 or later (replace `docker` with `podman`) and the NVIDIA Container Toolkit, which the DGX Spark already has. Podman 4.9, the one Ubuntu 24.04 installs, cannot read the GPU description the toolkit writes on the DGX Spark (CDI 0.7.0), and stops with `unresolvable CDI devices nvidia.com/gpu=all`; use Docker there.
+**With the container**, plain Ubuntu with PyTorch 2.14 and CUDA 13.0, for any NVIDIA GPU, the DGX Spark's GB10 included. You need Podman 5.1 or later and the NVIDIA Container Toolkit, which the DGX Spark already has. Ubuntu 24.04, the DGX Spark's system, installs Podman 4.9, which cannot read the GPU description the toolkit writes (CDI 0.7.0) and stops with `unresolvable CDI devices nvidia.com/gpu=all`. A current Podman for Ubuntu 24.04, amd64 and arm64, comes from the `home:alvistack` repository of the openSUSE Build Service (apt), or as a tarball from [podman-static](https://github.com/mgoltzsche/podman-static).
 
 ```bash
 git clone https://github.com/thinkube/meepsquared
-docker build -t meepsquared -f meepsquared/Containerfile meepsquared
+podman build -t meepsquared -f meepsquared/Containerfile meepsquared
 ```
 
 Then run a training job from the folder that holds it:
 
 ```bash
-docker run --rm -it --gpus all -e HF_TOKEN \
+podman run --rm -it --device nvidia.com/gpu=all -e HF_TOKEN \
   -v ~/.cache/huggingface:/root/.cache/huggingface -v "$PWD":/work -w /work \
   meepsquared meepsquared train job.yaml        # or: meepsquared python train.py
 ```
