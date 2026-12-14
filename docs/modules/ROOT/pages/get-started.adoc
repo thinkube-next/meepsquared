@@ -22,7 +22,7 @@ pip install meepsquared
 +
 FlashAttention is optional; without it, Meep² uses PyTorch's memory-efficient kernel, which is slower on Llama-style models.
 +
-With the container, plain Ubuntu with PyTorch 2.14 and NVIDIA's CUDA libraries from PyPI, for any NVIDIA GPU, the DGX Spark's GB10 included: `docker build -t meepsquared -f meepsquared/Containerfile meepsquared` in the folder where you cloned the repository, then `docker run --rm -it --gpus all -e HF_TOKEN -v ~/.cache/huggingface:/root/.cache/huggingface -v "$PWD":/work -w /work meepsquared python train.py`. For GRPO with vLLM inside the trainer, add `--build-arg VLLM=<the wheel's URL>` (xref:grpo.adoc#_installing_vllm[Installing vLLM]).
+With the container, plain Ubuntu with PyTorch 2.14 and NVIDIA's CUDA libraries from PyPI, for any NVIDIA GPU, the DGX Spark's GB10 included: `docker build -t meepsquared -f meepsquared/Containerfile meepsquared` in the folder where you cloned the repository, then `docker run --rm -it --gpus all -e HF_TOKEN -v ~/.cache/huggingface:/root/.cache/huggingface -v "$PWD":/work -w /work meepsquared python train.py`. Podman 5.1 or later works the same with `--device nvidia.com/gpu=all` in place of `--gpus all`; Podman 4.9, the one Ubuntu 24.04 installs, cannot read the GPU description the NVIDIA Container Toolkit writes on the DGX Spark (CDI 0.7.0) and stops with `unresolvable CDI devices nvidia.com/gpu=all`, so use Docker there. For GRPO with vLLM inside the trainer, add `--build-arg VLLM=<the wheel's URL>` (xref:grpo.adoc#_installing_vllm[Installing vLLM]).
 
 . Train. This trains LoRA on Qwen3-8B with the no_robots conversations:
 +

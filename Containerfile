@@ -7,7 +7,7 @@
 #   docker run --rm -it --gpus all -e HF_TOKEN -v ~/.cache/huggingface:/root/.cache/huggingface \
 #     -v $PWD:/work -w /work meepsquared meepsquared train job.yaml
 #
-# podman works the same.
+# podman 5.1 or later works the same; podman 4.9 cannot read the toolkit's CDI 0.7.0 GPU description.
 #
 # PyTorch with CUDA 13.0 and NVIDIA's CUDA libraries come from PyPI, as pip installs them, so no NVIDIA container
 # image is part of it. pip adds meepsquared at the versions it is tested with: Transformers, PEFT, TRL, Liger

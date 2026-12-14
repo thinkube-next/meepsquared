@@ -42,7 +42,7 @@ pip install meepsquared
 
 Meep² installs the versions it is tested with: Transformers 5.20.2, TRL 1.16.0, PEFT 0.21.2 and the rest. FlashAttention is optional: without it, Meep² uses PyTorch's own attention, which is slower on Llama-style models.
 
-**With the container**, plain Ubuntu with PyTorch 2.14 and CUDA 13.0, for any NVIDIA GPU, the DGX Spark's GB10 included. You need Docker or Podman (replace `docker` with `podman`) and the NVIDIA Container Toolkit, which the DGX Spark already has:
+**With the container**, plain Ubuntu with PyTorch 2.14 and CUDA 13.0, for any NVIDIA GPU, the DGX Spark's GB10 included. You need Docker or Podman 5.1 or later (replace `docker` with `podman`) and the NVIDIA Container Toolkit, which the DGX Spark already has. Podman 4.9, the one Ubuntu 24.04 installs, cannot read the GPU description the toolkit writes on the DGX Spark (CDI 0.7.0), and stops with `unresolvable CDI devices nvidia.com/gpu=all`; use Docker there.
 
 ```bash
 git clone https://github.com/thinkube/meepsquared
