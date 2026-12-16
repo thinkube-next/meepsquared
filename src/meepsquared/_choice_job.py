@@ -993,6 +993,7 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     the model, which is not loaded: the lines that need it are the measuring plan's, the times and the memory are its
     measurements, and the rest is decided as with the model. The _Prepared holds no model and no trainer."""
     from meepsquared import _allocator, _sessions
+    from meepsquared import job as m2_job
     from meepsquared.job import (EVALUATIONS, PREPROCESSED, RESUMED, TIMED_STEPS, Decision, MeasureAgain, Plan,
                                  _decide, _gib, _ordered, _Prepared, _reused_decision, _say, _steps_text)
     from meepsquared.models import MeepLanguageModel, load_tokenizer
@@ -1155,7 +1156,10 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     # Learning
     rate = recipe.learning_rate if recipe.learning_rate is not None else LEARNING_RATE
     head_rate = recipe.head_learning_rate if recipe.head_learning_rate is not None else HEAD_LEARNING_RATE
-    warmup = recipe.warmup_steps if recipe.warmup_steps is not None else WARMUP_STEPS
+    # The reference's warm-up, at most a share of the planned steps as an SFT job's (job.warmup_steps): a warm-up
+    # longer than the run keeps the learning rates far below their peak for all of it
+    warmup_auto = min(WARMUP_STEPS, int(m2_job.WARMUP_SHARE * total))
+    warmup = recipe.warmup_steps if recipe.warmup_steps is not None else warmup_auto
     head_only = recipe.head_only if recipe.head_only is not None else HEAD_ONLY
     weight_decay = recipe.weight_decay if recipe.weight_decay is not None else WEIGHT_DECAY
     max_grad_norm = recipe.max_grad_norm if recipe.max_grad_norm is not None else MAX_GRAD_NORM
@@ -1178,8 +1182,9 @@ def prepare(job, reusing: dict = None, reused_from: str = ""):
     decisions.append(_decide("schedule", "schedule", recipe.schedule, SCHEDULE,
                              lambda s: "linear warm-up, then linear decay to 0 over the planned steps",
                              f"min(1, (s + 1) / warm-up) x (1 - s / {total}) at step s; {REFERENCE}"))
-    decisions.append(_decide("warmup_steps", "warm-up", recipe.warmup_steps, WARMUP_STEPS, lambda n: f"{n} steps",
-                             REFERENCE))
+    decisions.append(_decide("warmup_steps", "warm-up", recipe.warmup_steps, warmup_auto, lambda n: f"{n} steps",
+                             f"{REFERENCE} ({WARMUP_STEPS} steps), at most {m2_job.WARMUP_SHARE:.0%} of the "
+                             f"{total} planned steps"))
     if group_metrics is not None:
         counts = {}
         for r in rows:

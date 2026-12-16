@@ -900,3 +900,10 @@ def test_a_folder_with_another_datas_answers_is_refused(tokenizer, tmp_path):
 def test_a_folder_without_a_choice_model_is_refused(tmp_path):
     with pytest.raises(FileNotFoundError, match="not a folder a choice training saved"):
         m2.MeepChooser.from_pretrained(tmp_path)
+
+
+def test_the_warm_up_is_at_most_a_share_of_the_planned_steps(tokenizer, tmp_path):
+    from meepsquared import _choice_job
+
+    job = make_job(tokenizer, tmp_path, steps=40, recipe={"warmup_steps": None})
+    assert job.plan()["warmup_steps"].value == min(_choice_job.WARMUP_STEPS, int(0.05 * 40))
