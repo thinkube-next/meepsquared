@@ -22,6 +22,9 @@ ARG PYTORCH_IMAGE=nvcr.io/nvidia/pytorch
 ARG PYTORCH_TAG=26.03-py3
 FROM ${PYTORCH_IMAGE}:${PYTORCH_TAG}
 ARG MEEPSQUARED=meepsquared
+# The container's PyYAML is Debian's, which pip cannot uninstall (it has no RECORD file); pip's own is put over it
+# first, so that meepsquared's pin of PyYAML can replace it
+RUN pip install --no-cache-dir --break-system-packages --ignore-installed --no-deps PyYAML
 RUN pip install --no-cache-dir --break-system-packages "${MEEPSQUARED}"
 # VLLM: the URL of a vLLM wheel built for this container's PyTorch (tk-vllm-wheels, release v<vllm>-nv<container>,
 # v0.22.1-nv26.03 for this tag), for GRPO with vLLM inside the trainer; empty leaves vLLM out. vLLM's dependency
