@@ -13,11 +13,14 @@
 # for the GPU; pip adds meepsquared at the versions it is tested with: Transformers, PEFT,
 # TRL, Liger Kernel, bitsandbytes, and the linear-attention kernels of Qwen 3.5 and 3.6.
 #
-# PYTORCH_TAG picks the NGC release (26.03 ships PyTorch 2.11). MEEPSQUARED is the pip
+# PYTORCH_TAG picks the NGC release (26.03 ships PyTorch 2.11); PYTORCH_IMAGE is where that
+# image is, NGC's registry by default, or a copy of it such as localhost/library/pytorch, the
+# one Thinkube AI Workstation keeps in Podman's store. MEEPSQUARED is the pip
 # requirement: a release from PyPI by default, or a commit of the repository,
 # for example "meepsquared @ git+https://github.com/thinkube/meepsquared@<commit>".
+ARG PYTORCH_IMAGE=nvcr.io/nvidia/pytorch
 ARG PYTORCH_TAG=26.03-py3
-FROM nvcr.io/nvidia/pytorch:${PYTORCH_TAG}
+FROM ${PYTORCH_IMAGE}:${PYTORCH_TAG}
 ARG MEEPSQUARED=meepsquared
 RUN pip install --no-cache-dir --break-system-packages "${MEEPSQUARED}"
 # VLLM: the URL of a vLLM wheel built for this container's PyTorch (tk-vllm-wheels, release v<vllm>-nv<container>,
