@@ -181,6 +181,25 @@ def test_the_status_file_follows_the_training(tokenizer, tmp_path, monkeypatch):
     assert writes[-1]["updated"].endswith("+00:00")
 
 
+def test_the_losses_file_has_every_logged_loss(tokenizer, tmp_path, monkeypatch):
+    status, losses = tmp_path / "status.json", tmp_path / "losses.jsonl"
+    jobs_from_yaml(monkeypatch, [make_job(tokenizer, tmp_path / "out")])
+    assert cli.main(["train", "job.yaml", "--status-file", str(status), "--losses-file", str(losses)]) == 0
+
+    lines = [json.loads(line) for line in losses.read_text().splitlines()]
+    state = json.loads((tmp_path / "out" / f"checkpoint-{STEPS}" / "trainer_state.json").read_text())
+    logged = [{"step": e["step"], "loss": e["loss"]} for e in state["log_history"] if "loss" in e]
+    written = [line for line in lines if "loss" in line]
+    assert [line["step"] for line in written] == [entry["step"] for entry in logged] == list(range(1, STEPS + 1))
+    assert [line["loss"] for line in written] == pytest.approx([entry["loss"] for entry in logged])
+
+
+def test_a_losses_file_needs_a_status_file(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["train", "job.yaml", "--losses-file", "losses.jsonl"])
+    assert "--losses-file needs --status-file" in capsys.readouterr().err
+
+
 def test_a_sigterm_stops_the_training_with_a_checkpoint(tokenizer, tmp_path, monkeypatch):
     output, status = tmp_path / "out", tmp_path / "status.json"
     job = make_job(tokenizer, output)

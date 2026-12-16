@@ -10,6 +10,7 @@
                                         writes answers.jsonl and scores.json in OUT (see meepsquared.chooser)
     --json                              prints the plan and the result as JSON, for a platform to read
     --status-file STATUS.json           writes the training's state there as it goes (see meepsquared._sessions)
+    --losses-file LOSSES.jsonl          appends each logged loss and evaluation loss there, a line of JSON each
     --stop-file STOP                    when this file exists, stops at the end of the step with a checkpoint
     --resume                            continues from the latest checkpoint in the job's output folder
 
@@ -40,6 +41,8 @@ def parser() -> argparse.ArgumentParser:
     train.add_argument("--plan-only", action="store_true", help="print the plan and stop; nothing is trained")
     train.add_argument("--json", action="store_true", help="print the plan and the result as JSON")
     train.add_argument("--status-file", help="a JSON file of the training's state, written as it goes")
+    train.add_argument("--losses-file", help="a file each logged loss and evaluation loss is appended to, a line of "
+                                             "JSON each; needs --status-file")
     train.add_argument("--stop-file", help="when this file exists, stop at the end of the step with a checkpoint "
                                            "(exit code 75)")
     train.add_argument("--resume", action="store_true",
@@ -68,8 +71,11 @@ def main(argv: Optional[list] = None) -> int:
         return _preprocess(args)
     if args.command == "score":
         return _score(args)
-    if args.plan_only and (args.status_file or args.stop_file or args.resume):
-        command.error("--plan-only trains nothing; --status-file, --stop-file and --resume are for a training")
+    if args.plan_only and (args.status_file or args.stop_file or args.resume or args.losses_file):
+        command.error("--plan-only trains nothing; --status-file, --losses-file, --stop-file and --resume are for a "
+                      "training")
+    if args.losses_file and not args.status_file:
+        command.error("--losses-file needs --status-file: the losses are written with the training's status")
     try:
         return _train(args)
     except Exception as error:
@@ -133,7 +139,7 @@ def _train(args) -> int:
         if _sessions.main_process():
             print(json.dumps({"plan": plan.to_dict()}), flush=True)
     result = job.train(resume=args.resume, stop_file=args.stop_file, status_file=args.status_file,
-                       stop_on_sigterm=True)
+                       stop_on_sigterm=True, losses_file=args.losses_file)
     if not result.paused:
         result.save(result.output)
     if not _sessions.main_process():
