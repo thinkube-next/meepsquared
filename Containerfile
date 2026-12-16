@@ -13,9 +13,12 @@
 # image is part of it. pip adds meepsquared at the versions it is tested with: Transformers, PEFT, TRL, Liger
 # Kernel, bitsandbytes, and the linear-attention kernels of Qwen 3.5 and 3.6.
 #
-# TORCH is the PyTorch release. MEEPSQUARED is the pip requirement: a release from PyPI by default, or a commit of
-# the repository, for example "meepsquared @ git+https://github.com/thinkube/meepsquared@<commit>".
-FROM ubuntu:24.04
+# TORCH is the PyTorch release. MEEPSQUARED is the pip requirement: a release from PyPI by default, a commit of the
+# repository, for example "meepsquared @ git+https://github.com/thinkube/meepsquared@<commit>", or /src/meepsquared,
+# the build's context, where it is copied: a build from a checkout of the repository installs that checkout.
+# BASE_IMAGE is Ubuntu 24.04, or a copy of it such as localhost/library/ubuntu:24.04.
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE}
 ARG TORCH=2.14.0
 ARG MEEPSQUARED=meepsquared
 ENV DEBIAN_FRONTEND=noninteractive
@@ -47,4 +50,5 @@ RUN if [ -n "${VLLM}" ]; then \
            "flashinfer-jit-cache==${FLASHINFER}+cu130" \
            $(for f in ${FAMILIES}; do echo "flashinfer-jit-cache-${f}==${FLASHINFER}+cu130"; done); \
     fi
+COPY . /src/meepsquared
 RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cu130 "torch==${TORCH}" "${MEEPSQUARED}"
