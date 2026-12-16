@@ -13,6 +13,11 @@
   then renamed over it), so that a reader never sees half of it. Report is
   the TrainerCallback that writes it after each step, log, evaluation and
   checkpoint. The time per step leaves the evaluations out.
+- Losses: the losses file, a line of JSON appended for each loss the
+  trainer logs ({"step", "loss"}) and each evaluation ({"step",
+  "eval_loss"}), so that a reader sees every one, however fast the steps
+  go; the status file holds only the latest. A reader may find the last
+  line half written.
 - The checkpoints: the latest one is the one a resumed training continues
   from. A training starting afresh is refused where checkpoints of another
   are, as a later resume would continue theirs. A resumed training must
@@ -153,8 +158,9 @@ class Report(TrainerCallback):
     evaluation's, a resumed training's earlier sessions' too.
     """
 
-    def __init__(self, status: Status):
+    def __init__(self, status: Status, losses=None):
         self.status = status
+        self.losses = Path(losses) if losses is not None else None
         self.ends = []
         self.evaluating = 0.0
 
@@ -175,9 +181,15 @@ class Report(TrainerCallback):
         self.status.update(step=state.global_step, total_steps=state.max_steps, seconds_per_step=seconds,
                            eta_seconds=eta)
 
+    def _append(self, line: dict) -> None:
+        if self.losses is not None:
+            with self.losses.open("a") as f:
+                f.write(json.dumps(line) + "\n")
+
     def on_log(self, args, state, control, logs=None, **kwargs):
         if state.is_world_process_zero and logs and "loss" in logs:
             self.status.update(loss=float(logs["loss"]))
+            self._append({"step": state.global_step, "loss": float(logs["loss"])})
 
     def on_evaluate(self, args, state, control, metrics=None, **kwargs):
         if not state.is_world_process_zero:
@@ -187,6 +199,7 @@ class Report(TrainerCallback):
             self.evaluating += time.perf_counter() - self.ends[-1]
         if metrics and "eval_loss" in metrics:
             self.status.update(eval_loss=float(metrics["eval_loss"]), eval_step=state.global_step)
+            self._append({"step": state.global_step, "eval_loss": float(metrics["eval_loss"])})
 
     def on_save(self, args, state, control, **kwargs):
         if state.is_world_process_zero:

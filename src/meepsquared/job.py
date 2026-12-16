@@ -808,7 +808,8 @@ class TrainingJob:
         """TRL's SFTTrainer or GRPOTrainer, set up as train() would run it, not trained."""
         return self._prepare().trainer
 
-    def train(self, resume: bool = False, stop_file=None, status_file=None, stop_on_sigterm: bool = False) -> Result:
+    def train(self, resume: bool = False, stop_file=None, status_file=None, stop_on_sigterm: bool = False,
+              losses_file=None) -> Result:
         """Print the plan, then train. Returns the Result.
 
         resume: continue from the latest checkpoint in the output folder, with
@@ -819,6 +820,8 @@ class TrainingJob:
         training saves a checkpoint and stops, and the Result is paused;
         stop_on_sigterm does the same on a SIGTERM. status_file: a JSON file
         of the training's state, written as it goes (see meepsquared._sessions).
+        losses_file: a file each logged loss and evaluation loss is appended to,
+        a line of JSON each; it needs status_file.
         """
         from meepsquared import _sessions
 
@@ -870,7 +873,7 @@ class TrainingJob:
             trainer.add_callback(stop)
         report = None
         if status is not None:
-            report = _sessions.Report(status)
+            report = _sessions.Report(status, losses_file)
             trainer.add_callback(report)
             status.update(state="training", plan=prepared.plan.to_dict(), step=step,
                           total_steps=prepared.plan["length"].value)
