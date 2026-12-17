@@ -77,10 +77,35 @@ What swap means depends on the GPU, and the plan says which:
 | GPU | With `swap` |
 |---|---|
 | Its own memory (RTX 3090) | PyTorch allocates CUDA managed memory: what the GPU lacks stays in the host's memory and moves over PCIe as it is used |
-| Shares the system's memory (GB10) | The allocator's cap counts the system's free swap. Whether the GPU's memory can be paged out on the GB10 is measured in the check; if it cannot, the plan says swap is not possible there, and refuses |
+| Shares the system's memory (GB10) | Not possible: the plan refuses swap and says why (see below) |
 | Apple (MPS) | macOS swaps; the cap of MPS's allocator is lifted. Part of the Mac's work (milestone 7) |
 
-### 5. While it runs
+#### Why the GB10 cannot swap a training
+
+NVIDIA's DGX Spark Porting Guide (CUDA) names `cudaMalloc`, which PyTorch's
+allocator uses, a "pinned device memory allocator" on the DGX Spark. Pinned
+memory is page-locked: the kernel never moves it to swap. NVIDIA's DGX Spark
+Known Issues say only that the CPU can free DRAM by swapping pages out, and
+that `cudaMemGetInfo` does not count that memory. So swap on a GB10 can take the
+page cache and other processes' memory, never the training's tensors. NVIDIA's
+documentation says nothing of managed memory (`cudaMallocManaged`) being paged
+out there, so Meep² does not rely on it.
+
+Reports on NVIDIA's forum agree: an allocation past the memory a GB10 has
+freezes the machine instead of failing, and swap makes the freeze more likely.
+This is why `_unified_memory` caps the allocator.
+
+On a GB10 the plan with `swap` is refused: "the GB10 cannot swap a training: its
+GPU memory is pinned system memory (NVIDIA, DGX Spark Porting Guide)", with
+what the training needs and what is free.
+
+Sources, read on 2026-12-17:
+
+- https://docs.nvidia.com/dgx/dgx-spark-porting-guide/latest/porting/cuda.html
+- https://docs.nvidia.com/dgx/dgx-spark/known-issues.html
+- https://forums.developer.nvidia.com/t/dgx-spark-becomes-unresponsive-zombie-instead-of-throwing-cuda-oom/353752
+
+## 5. While it runs
 
 The status file gains `memory`: the GPU's reserved memory, the system's
 available memory, and the swap in use, written with each step. With
@@ -101,6 +126,13 @@ time on the run's page.
    QLoRA, and the run trains.
 2. A model whose QLoRA does not fit at all: the plan says what it needs and
    that it would swap, before any load; the run does not start.
-3. The same with "Train with swap": the run trains, and Forge shows the swap
-   and the step time. tkspark has no swap today; this step needs a swap file
-   there.
+3. On tkspark, "Train with swap" is refused, saying why.
+
+And on tkamd2 (RTX 3090), before it joins the cluster (c1a), with a swap file the
+machines lane adds for the check and removes after it:
+
+4. A training that does not fit one GPU, with "Train with swap": it trains on
+   CUDA managed memory, and Forge shows the memory, the swap and the step time.
+
+tkspark cannot hold a swap file while it is a node of the cluster: the kubelet
+refuses to start with swap on.
