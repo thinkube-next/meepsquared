@@ -1988,7 +1988,9 @@ class TrainingJob:
 
         def largest_fitting(start: int, smaller: Callable[[int], int], as_budget: bool = False) -> int:
             """From `start` down, by `smaller`: the first micro-batch that fits with every layer checkpointed;
-            as_budget, each one with a budget of its own rows."""
+            as_budget, each one with a budget of its own rows. A training the person chose to swap trains one."""
+            if fit.swap:
+                return 1
             micro = start
             while not fits(micro, micro if as_budget else slots):
                 if micro == 1:
@@ -2079,6 +2081,11 @@ class TrainingJob:
             whole_why = (f"the fewest layers recomputed whole that fit with {overrides.selective_layers} "
                          f"selective; {checkpoint_why}")
             layout = _checkpointing.Recompute(whole_auto, overrides.selective_layers)
+        elif fit.swap:
+            # Swapping, the least memory: every layer recomputed whole
+            layout = _checkpointing.Recompute(layer_count, 0)
+            whole_auto, selective_auto = layer_count, 0
+            whole_why = f"the person chose to swap, and the least memory is every layer recomputed; {checkpoint_why}"
         else:
             layout = auto_layout
         # Set as a layout, so that the trainer takes the layers as they are and does not measure again
@@ -2325,7 +2332,7 @@ class TrainingJob:
             # against the budget. A peak over it puts more layers to recompute whole and times again.
             timing, layout, corrected = _timed_steps_fitting(
                 trainer, peft_model, largest, accumulation, timed, eval_largest, layout, figures, layer_count,
-                device, overrides.checkpointed_layers is not None, margin_bytes)
+                device, overrides.checkpointed_layers is not None, None if fit.swap else margin_bytes)
             if corrected:
                 for i, d in enumerate(decisions):
                     if d.name == "checkpointed_layers":

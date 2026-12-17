@@ -75,14 +75,15 @@ class Status:
     """The status file of a training: its state, its step, its last loss, its speed and its last checkpoint.
     milestone_running, while a milestone answers its rows: {"step", "answered", "rows", "groups", "started_at"},
     groups {group: {"right", "of"}}: of the rows answered so far, how many by group and how many of those right (a
-    choice milestone's rows without a group count as "all"); null else."""
+    choice milestone's rows without a group count as "all"); null else. memory, after each step (memory_now):
+    {"gpu_reserved_bytes", "available_bytes", "swap_used_bytes"}."""
 
     def __init__(self, path):
         self.path = Path(path)
         self.fields = {"state": "planning", "step": 0, "total_steps": 0, "loss": None, "seconds_per_step": None,
                        "eta_seconds": None, "checkpoint": None, "plan": None, "error": None, "eval_loss": None,
                        "eval_step": None, "milestones": None, "milestone_seconds": None, "next_milestone": None,
-                       "milestone_running": None}
+                       "milestone_running": None, "memory": None}
 
     def update(self, **fields) -> None:
         unknown = set(fields) - set(self.fields)
@@ -153,6 +154,33 @@ class Stop(TrainerCallback):
                 self.status.update(state="stopping", step=state.global_step)
 
 
+def meminfo(text: str) -> dict:
+    """The fields of /proc/meminfo's text, in bytes."""
+    fields = {}
+    for line in text.splitlines():
+        name, _, rest = line.partition(":")
+        parts = rest.split()
+        if parts:
+            fields[name] = int(parts[0]) * (1024 if parts[1:] == ["kB"] else 1)
+    return fields
+
+
+def memory_now() -> dict:
+    """The memory a training is in, after a step: what PyTorch's allocator holds on the GPU, what the system has
+    available without swapping, and the swap in use; None where not read (no CUDA GPU, no /proc/meminfo)."""
+    import torch
+
+    gpu = torch.cuda.memory_reserved() if torch.cuda.is_available() else None
+    available = swap = None
+    if os.path.exists("/proc/meminfo"):
+        with open("/proc/meminfo") as f:
+            fields = meminfo(f.read())
+        available = fields.get("MemAvailable")
+        if "SwapTotal" in fields and "SwapFree" in fields:
+            swap = fields["SwapTotal"] - fields["SwapFree"]
+    return {"gpu_reserved_bytes": gpu, "available_bytes": available, "swap_used_bytes": swap}
+
+
 class Report(TrainerCallback):
     """Writes the status after each optimizer step, each log and each checkpoint, on the main process.
 
@@ -184,7 +212,7 @@ class Report(TrainerCallback):
             seconds = (self.ends[-1] - self.ends[0] - self.evaluating) / (len(self.ends) - 1)
             eta = seconds * (state.max_steps - state.global_step)
         self.status.update(step=state.global_step, total_steps=state.max_steps, seconds_per_step=seconds,
-                           eta_seconds=eta)
+                           eta_seconds=eta, memory=memory_now())
 
     def _append(self, line: dict) -> None:
         if self.losses is not None:

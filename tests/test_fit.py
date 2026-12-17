@@ -85,3 +85,20 @@ def test_auto_in_yaml_is_auto_mode():
     assert TrainingJob(model="m", data="d", method="auto").method is None
     with pytest.raises(ValueError, match="'auto'"):
         TrainingJob(model="m", data="d", method="full")
+
+
+def test_meminfo_reads_bytes():
+    from meepsquared import _sessions
+
+    text = "MemTotal:       16000 kB\nMemAvailable:    8000 kB\nSwapTotal:       4000 kB\nSwapFree:        1000 kB\n"
+    fields = _sessions.meminfo(text)
+    assert fields["MemAvailable"] == 8000 * 1024
+    assert fields["SwapTotal"] - fields["SwapFree"] == 3000 * 1024
+
+
+def test_the_gb10_refuses_swap(monkeypatch):
+    from meepsquared import _unified_memory
+
+    monkeypatch.setattr(_unified_memory, "shares_system_memory", lambda device=0: True)
+    with pytest.raises(RuntimeError, match="pinned"):
+        _fit.swap_way(0)
