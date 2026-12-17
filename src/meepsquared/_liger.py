@@ -43,6 +43,19 @@ def set_loss_chunk_budget(value: int) -> None:
     _budget["value"] = value
 
 
+def wanted() -> tuple[bool, str]:
+    """Whether Liger is on when not given, and why."""
+    import importlib.util
+
+    from meepsquared import _mps
+
+    if _mps.available():
+        return False, f"Liger's kernels are {_mps.TRITON_REASON}"
+    if importlib.util.find_spec("liger_kernel") is None:
+        return False, "Liger Kernel is not installed"
+    return True, "from_pretrained's default"
+
+
 def prepare(model, loss_chunk_budget: int) -> None:
     """Check that Liger has patches for the model, and set the chunk budget.
 

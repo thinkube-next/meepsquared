@@ -3,6 +3,8 @@
 
 """On a GPU that shares the system's memory, PyTorch's allocator is capped below what the system has available."""
 
+import sys
+
 import pytest
 
 from meepsquared import _unified_memory
@@ -20,10 +22,12 @@ def test_a_machine_with_less_than_the_headroom_left_is_refused_with_the_figures(
         _unified_memory.allocator_cap(3 * GIB, 64 * GIB)
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc and the CPU affinity, which Linux has")
 def test_available_memory_reads_the_kernel():
     assert _unified_memory.available_memory() > 0
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc and the CPU affinity, which Linux has")
 def test_job_cores_is_the_affinity_within_the_cgroup_quota(monkeypatch, tmp_path):
     monkeypatch.setattr(_unified_memory.os, "sched_getaffinity", lambda pid: set(range(16)))
     real_open = open
@@ -42,6 +46,7 @@ def test_job_cores_is_the_affinity_within_the_cgroup_quota(monkeypatch, tmp_path
     assert _unified_memory.job_cores() == 1
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc and the CPU affinity, which Linux has")
 def test_job_cores_without_a_cgroup_file_is_the_affinity(monkeypatch):
     monkeypatch.setattr(_unified_memory.os, "sched_getaffinity", lambda pid: set(range(6)))
     real_open = open

@@ -24,10 +24,12 @@ dependencies = [
     "peft==0.21.2",
     "datasets==4.8.4",
     "accelerate==1.15.0",
-    "liger-kernel==0.8.5",
+    # Liger and FLA are Triton kernels; Triton has no macOS build, so on macOS (MPS) they are left out and
+    # Meep² uses PyTorch's own computation instead.
+    "liger-kernel==0.8.5; sys_platform == 'linux'",
     "bitsandbytes==0.50.2",
-    "flash-linear-attention==0.6.0",
-    "fla-core==0.6.0",
+    "flash-linear-attention==0.6.0; sys_platform == 'linux'",
+    "fla-core==0.6.0; sys_platform == 'linux'",
     "requests==2.32.5",
     "pyyaml==6.0.3",
 ]

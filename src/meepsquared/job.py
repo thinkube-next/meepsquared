@@ -23,6 +23,7 @@ A job is also plain data: TrainingJob.from_dict, to_dict, from_yaml, to_yaml,
 and the command `meepsquared train job.yaml` (see meepsquared.cli).
 """
 
+import contextlib
 import dataclasses
 import importlib
 import importlib.util
@@ -831,7 +832,7 @@ class TrainingJob:
         stop = (_sessions.Stop(stop_file, stop_on_sigterm, status) if stop_file is not None or stop_on_sigterm
                 else None)
         try:
-            return self._train(resume, stop, status)
+            return self._train(resume, stop, status, losses_file)
         except Exception as error:
             if status is not None:
                 status.update(state="failed", error=f"{type(error).__name__}: {error}")
@@ -840,10 +841,10 @@ class TrainingJob:
             if stop is not None:
                 stop.close()
 
-    def _train(self, resume: bool, stop, status) -> Result:
+    def _train(self, resume: bool, stop, status, losses_file=None) -> Result:
         import torch
 
-        from meepsquared import _batches, _milestones, _sessions, _unified_memory
+        from meepsquared import _batches, _milestones, _mps, _sessions, _unified_memory
 
         # The output folder is checked before the model loads: a resume needs a checkpoint and the first session's
         # plan, whose batches and layout it keeps unless plan() or trainer() measured them already; a new training
@@ -888,12 +889,15 @@ class TrainingJob:
             print(prepared.plan, flush=True)
         device = next(prepared.model.parameters()).device
         on_gpu = device.type == "cuda"
+        on_mps = device.type == "mps"
         if on_gpu:
             torch.cuda.reset_peak_memory_stats(device)
         if on_gpu and _unified_memory.shares_system_memory(device.index or 0):
             _unified_memory.recap_allocator(device.index or 0)
         start = time.perf_counter()
-        trainer.train(resume_from_checkpoint=checkpoint)
+        # MPS keeps no peak: it is sampled (meepsquared._mps.Peak)
+        with (_mps.Peak() if on_mps else contextlib.nullcontext()) as sampled:
+            trainer.train(resume_from_checkpoint=checkpoint)
         seconds = time.perf_counter() - start
         prepared.trained = True
         state = trainer.state
@@ -905,7 +909,8 @@ class TrainingJob:
         if status is not None:
             status.update(state="paused" if paused else "completed", step=state.global_step, checkpoint=latest)
         return Result(steps=state.global_step, seconds=seconds, final_loss=losses[-1] if losses else None,
-                      peak_memory_bytes=torch.cuda.max_memory_allocated(device) if on_gpu else None,
+                      peak_memory_bytes=(torch.cuda.max_memory_allocated(device) if on_gpu
+                                         else sampled.bytes if on_mps else None),
                       output=output, paused=paused, checkpoint=latest, evaluations=evaluations,
                       milestones=milestones.records() if milestones is not None else [],
                       _model=prepared.model,
@@ -966,7 +971,7 @@ class TrainingJob:
         """The model and tokenizer, and the loading decisions."""
         import torch
 
-        from meepsquared import _unified_memory
+        from meepsquared import _mps, _unified_memory
         from meepsquared.models import MeepLanguageModel
 
         overrides = self.overrides
@@ -996,9 +1001,13 @@ class TrainingJob:
             raise ValueError("tokenizer is for a loaded model; with a model id or path meepsquared loads its tokenizer")
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
         shared = torch.cuda.is_available() and _unified_memory.shares_system_memory(local_rank)
-        loading = [Decision("loading", "loading", "shard_by_shard" if shared else "whole",
-                            f"shard by shard to GPU {local_rank}" if shared else f"to GPU {local_rank}",
-                            "the GPU shares the system's memory" if shared else "")]
+        if _mps.available():
+            loading = [Decision("loading", "loading", "whole", "to Apple's GPU (MPS)",
+                                "PyTorch sees no CUDA GPU, and Apple's GPU through MPS")]
+        else:
+            loading = [Decision("loading", "loading", "shard_by_shard" if shared else "whole",
+                                f"shard by shard to GPU {local_rank}" if shared else f"to GPU {local_rank}",
+                                "the GPU shares the system's memory" if shared else "")]
         kwargs = {"max_seq_length": max_length, "load_in_4bit": self.method == "qlora",
                   "load_in_fp8": self.method == "fp8"}
         if overrides.attention is not None:
@@ -1008,7 +1017,10 @@ class TrainingJob:
         if overrides.milestone_engine == "vllm":
             kwargs["shared_vllm"] = self._shared_vllm_settings(max_length)
         model, tokenizer = MeepLanguageModel.from_pretrained(self.model, **kwargs)
-        if model._meepsquared.get("allocator_cap"):
+        if model._meepsquared.get("allocator_cap") and _mps.available():
+            loading.append(Decision("allocator_cap", "allocator cap", model._meepsquared["allocator_cap"],
+                                    f"{model._meepsquared['allocator_cap'] / 2**30:.1f} GiB", _MPS_CAP_REASON))
+        elif model._meepsquared.get("allocator_cap"):
             loading.append(Decision("allocator_cap", "allocator cap", model._meepsquared["allocator_cap"],
                                     f"{model._meepsquared['allocator_cap'] / 2**30:.1f} GiB",
                                     "the system's available memory less 4 GiB for the page cache and the machine's "
@@ -1232,8 +1244,8 @@ class TrainingJob:
 
         from trl import GRPOConfig, SFTConfig
 
-        from meepsquared import (_allocator, _batches, _checkpointing, _compile, _data_checks, _milestones, _moe,
-                            _preprocess, _selective, _sessions, _unified_memory, chat_templates)
+        from meepsquared import (_allocator, _batches, _checkpointing, _compile, _data_checks, _liger, _milestones,
+                                 _moe, _mps, _preprocess, _selective, _sessions, _unified_memory, chat_templates)
         from meepsquared.models import DEFAULT_TARGETS, MeepLanguageModel, _fused_wanted, keeps_examples_apart
 
         recipe, overrides = self.recipe, self.overrides
@@ -1262,7 +1274,9 @@ class TrainingJob:
         device = next(model.parameters()).device
         weights = {"lora": f"{dtype_name}", "qlora": f"4-bit NF4, computing in {dtype_name}",
                    "fp8": f"FP8 e4m3, computing in {dtype_name}"}[self.method]
-        decisions.append(Decision("weights", "weights", self.method, weights, f"method {self.method}"))
+        decisions.append(Decision("weights", "weights", self.method, weights, f"method {self.method}"
+                                  + (f"; {dtype_name}: {_mps.DTYPE_REASON}"
+                                     if device.type == "mps" and base_dtype == torch.float16 else "")))
 
         # Counted before LoRA; a 4-bit weight packs two parameters in a byte, and its quant_state has its shape
         parameters = sum(p.quant_state.shape.numel() if getattr(p, "quant_state", None) is not None else p.numel()
@@ -1302,7 +1316,9 @@ class TrainingJob:
         fused_auto, fused_why = _fused_wanted(model)
         attention = model.config._attn_implementation
         compile_auto, compile_why = _compile.decision(model.config, attention)
-        if device.type != "cuda":
+        if device.type == "mps":
+            compile_auto, compile_why = False, f"Apple's GPU (MPS): torch.compile's kernels are {_mps.TRITON_REASON}"
+        elif device.type != "cuda":
             compile_auto, compile_why = False, "the model is not on a CUDA GPU"
         peft_model = MeepLanguageModel.get_peft_model(
             model, r=rank, lora_alpha=alpha, lora_dropout=dropout, target_modules=targets,
@@ -1346,7 +1362,9 @@ class TrainingJob:
         # What the trainable parameters add to every step: their gradients and the optimizer's state for them.
         # Counted apart from the margin, which is for the loss, the workspaces and the passes' own buffers: an
         # adapter on every expert of a mixture of experts has hundreds of millions of parameters
-        optimizer_name = recipe.optimizer if recipe.optimizer is not None else OPTIMIZER
+        optimizer_auto, optimizer_why = ((_mps.OPTIMIZER, _mps.OPTIMIZER_REASON) if device.type == "mps"
+                                         else (OPTIMIZER, "8-bit AdamW: a quarter of AdamW's state memory"))
+        optimizer_name = recipe.optimizer if recipe.optimizer is not None else optimizer_auto
         trained_bytes = _checkpointing.trainable_bytes(peft_model, optimizer_name)
         trained_count = sum(p.numel() for p in peft_model.parameters() if p.requires_grad)
 
@@ -1378,7 +1396,7 @@ class TrainingJob:
         need_auto = (overrides.micro_batch is None or overrides.checkpointed_layers is None
                      or measured_budget)
         # A resumed training keeps the first session's batch and layout, and measures nothing
-        measure = (need_auto or device.type == "cuda") and first is None
+        measure = (need_auto or device.type in ("cuda", "mps")) and first is None
         measured = {}
         # SFT: the data as preprocessed, memory-mapped (see _data); the micro-batches are laid out
         # from the examples' lengths
@@ -1451,6 +1469,14 @@ class TrainingJob:
 
         def measurement(micro: int, budget_rows: Optional[int]):
             batch = shape(micro, budget_rows)
+            if not measured and device.type == "mps":
+                # The data is tokenized, host memory outside the allocator: the cap is set from what macOS has left
+                cap = _mps.cap_allocator()
+                model._meepsquared["allocator_cap"] = cap
+                decisions[:] = [dataclasses.replace(d, value=cap, text=f"{cap / 2**30:.1f} GiB",
+                                                    reason=_MPS_CAP_REASON + "; set again when the measurement "
+                                                                             "starts, after the data is tokenized")
+                                if d.name == "allocator_cap" else d for d in decisions]
             if batch not in measured:
                 if not measured and device.type == "cuda" and _unified_memory.shares_system_memory(device.index or 0):
                     # The data is tokenized and vLLM, if any, started, both host memory outside the allocator: the
@@ -1461,9 +1487,32 @@ class TrainingJob:
                 measured[batch] = _measure(peft_model, batch)
             return measured[batch]
 
+        # Without a fused loss (Liger off), the output layer's logits and the loss's copies of them, measured apart
+        fused_loss = bool(model._meepsquared.get("liger"))
+        heads = {}
+
+        def head(micro: int, budget_rows: Optional[int]) -> int:
+            if fused_loss:
+                return 0
+            batch = shape(micro, budget_rows)
+            if batch not in heads:
+                heads[batch] = _checkpointing.measure_head(peft_model, batch,
+                                                           float_outputs=base_args["fp16"] or base_args["bf16"])
+            return heads[batch]
+
         def fits(micro: int, budget_rows: Optional[int]) -> bool:
-            every, per_layer, free, total = measurement(micro, budget_rows)
-            return _checkpointing.fits(free - reserved(total) - trained_bytes,
+            try:
+                every, per_layer, free, total = measurement(micro, budget_rows)
+                needed = head(micro, budget_rows)
+            except (torch.OutOfMemoryError, RuntimeError) as error:
+                # A batch whose measurement itself overflows the allocator's cap does not fit
+                if not _mps.out_of_memory(error):
+                    raise
+                _checkpointing.empty_cache()
+                if micro == 1:
+                    raise
+                return False
+            return _checkpointing.fits(free - reserved(total) - trained_bytes - needed,
                                        _checkpointing.margin(device, free, total), every, per_layer)
 
         def largest_fitting(start: int, smaller: Callable[[int], int], as_budget: bool = False) -> int:
@@ -1476,9 +1525,11 @@ class TrainingJob:
                     every, per_layer, free, total = measurement(1, rows)
                     raise RuntimeError(f"the smallest micro-batch ({batch_text(1, rows)}) does not fit with every "
                                        f"layer checkpointed: it holds {_gib(every + per_layer)}, and "
-                                       f"{_gib(free - reserved(total) - trained_bytes - _checkpointing.margin(device, free, total))} "
+                                       f"{_gib(free - reserved(total) - trained_bytes - head(1, rows) - _checkpointing.margin(device, free, total))} "
                                        f"is free beyond the margin, the {_gib(trained_bytes)} of the trainable "
                                        "parameters' gradients and optimizer state" + (" and vLLM's share" if vllm else "")
+                                       + ("" if fused_loss else f" and the {_gib(head(1, rows))} of the output "
+                                                                "layer and the loss")
                                        + "; "
                                        "lower recipe.max_length or use method='qlora'")
                 micro = smaller(micro)
@@ -1528,7 +1579,7 @@ class TrainingJob:
         if measure:
             every, per_layer, free, total = measurement(micro, slots)
             figures = _measure_figures(peft_model, shape(micro, slots), every, per_layer, compiled)
-            usable = free - reserved(total) - trained_bytes
+            usable = free - reserved(total) - trained_bytes - head(micro, slots)
             margin_bytes = _checkpointing.margin(device, free, total)
             auto_layout = _checkpointing.choose(usable, margin_bytes, figures.per_layer, figures.per_selective,
                                                 figures.times, layer_count)
@@ -1540,6 +1591,8 @@ class TrainingJob:
                               f"{total / 2**30:.0f} GiB, {_gib(trained_bytes)} of it for the gradients and the "
                               f"{optimizer_name} state of {trained_count:,} trainable parameters"
                               + (f", {reserved(total) / 2**30:.0f} GiB of it kept for vLLM" if vllm else "")
+                              + ("" if fused_loss else f", {_gib(head(micro, slots))} for the output layer and the "
+                                                       "loss, which no fused loss spares (Liger off)")
                               + (f"; selective recomputation not offered: {selective_refusal}"
                                  if selective_refusal else ""))
         else:
@@ -1602,9 +1655,8 @@ class TrainingJob:
                                   + (f", on each of {world} processes" if world > 1 else ""), accumulation_why))
 
         # The optimizer and the learning rate, which a token budget scales
-        optimizer = recipe.optimizer if recipe.optimizer is not None else OPTIMIZER
-        decisions.append(_decide("optimizer", "optimizer", recipe.optimizer, OPTIMIZER, str,
-                                 "8-bit AdamW: a quarter of AdamW's state memory"))
+        optimizer = recipe.optimizer if recipe.optimizer is not None else optimizer_auto
+        decisions.append(_decide("optimizer", "optimizer", recipe.optimizer, optimizer_auto, str, optimizer_why))
         rate_base, size_why = by_size["learning_rate"]
         if by_tokens:
             rate_auto = scaled_learning_rate(rate_base, tokens)
@@ -1672,9 +1724,13 @@ class TrainingJob:
             if markers is not None:
                 chat_templates.train_on_responses_only(trainer, instruction_part=markers[0],
                                                        response_part=markers[1])
+            multiple = trainer.args.pad_to_multiple_of
             decisions.append(_decide("padding_free", "batches", overrides.padding_free, padding_free_auto,
-                                     lambda on: "packed, no padding" if on else "padded",
-                                     keeps_examples_apart(attention) if padding_free_auto else refusal or ""))
+                                     lambda on: "packed, no padding" if on else "padded"
+                                     + (f" to a multiple of {multiple}" if multiple else ""),
+                                     (keeps_examples_apart(attention) if padding_free_auto else refusal or "")
+                                     + ("; on Apple's GPU every new batch shape keeps a Metal graph of its own, so the "
+                                        "lengths are kept to a few" if multiple and device.type == "mps" else "")))
         else:
             from trl import GRPOTrainer
 
@@ -1761,10 +1817,9 @@ class TrainingJob:
         def liger(on: bool) -> str:
             return _liger_text(trainer.args) if on == trainer.args.use_liger_kernel else _on_off(on)
 
-        liger_auto = True if isinstance(self.model, str) else model._meepsquared["liger"]
-        decisions.append(_decide("liger", "Liger", overrides.liger, liger_auto, liger,
-                                 "from_pretrained's default" if isinstance(self.model, str)
-                                 else "as the model was loaded"))
+        liger_auto, liger_why = _liger.wanted() if isinstance(self.model, str) else (model._meepsquared["liger"],
+                                                                                    "as the model was loaded")
+        decisions.append(_decide("liger", "Liger", overrides.liger, liger_auto, liger, liger_why))
         decisions.append(Decision("allocator", "allocator", _allocator.DECISION, _allocator.DECISION))
 
         # The time per step: optimizer steps timed on the largest micro-batch, which also measures the memory, and on
@@ -1777,7 +1832,7 @@ class TrainingJob:
             time_why = "timed_steps=0"
         elif first is not None:
             time_why = "a resumed training: the first session's timing"
-        elif device.type != "cuda" and self.timed_steps is None:
+        elif device.type not in ("cuda", "mps") and self.timed_steps is None:
             time_why = "the model is not on a CUDA GPU; timed_steps set by hand times the steps there too"
         else:
             if lengths is None:
@@ -1913,7 +1968,8 @@ class TrainingJob:
                                                        self._first["estimated_seconds"])
             peak_gpu, peak_host, request = (self._first["peak_gpu_bytes"], self._first["peak_host_bytes"],
                                             self._first["memory_request_bytes"])
-        device_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "the CPU"
+        device_name = (torch.cuda.get_device_name(device) if device.type == "cuda"
+                       else _mps.device_name() if device.type == "mps" else "the CPU")
         plan = Plan(model=self.model if isinstance(self.model, str) else str(model.config._name_or_path),
                     task=self.task, method=self.method, device=device_name, free_bytes=free_bytes,
                     decisions=_ordered(decisions), seconds_per_step=seconds_per_step, estimated_seconds=estimated,
@@ -1922,6 +1978,12 @@ class TrainingJob:
                                    milestone_rows=milestone_rows, milestone_scorer=milestone_scorer)
         return self._prepared
 
+
+# The allocator's cap on Apple's GPU, why
+_MPS_CAP_REASON = ("what macOS gives without swapping (free, file-backed and purgeable pages) plus what this process "
+                   "holds, less 2 GiB for macOS and this process's memory outside the allocator, at most Metal's "
+                   "working set; MPS would otherwise allocate up to 1.7 times the working set, into swap: an overflow "
+                   "is this process's error, not swap")
 
 # The most timings of the steps a plan runs while it looks for the fewest layers to recompute
 TIMING_ATTEMPTS = 10
@@ -2000,15 +2062,24 @@ def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: i
     """
     import torch
 
-    from meepsquared import _checkpointing, _sessions
+    from meepsquared import _checkpointing, _mps, _sessions
 
     budget = _checkpointing.peak_budget(device, margin) if margin is not None else None
     corrected = ""
     failed = None  # the most layers recomputed whole that did not fit
     fitting = None  # (layers recomputed whole, timing, layout) of the fewest that fit
+    # On Apple's GPU the peak is sampled, and a sample misses short allocations: the allocator is held to the budget
+    # while the steps are timed, so that a step over it fails here (meepsquared._mps)
+    held_to_budget = device.type == "mps" and budget is not None and _mps.CAP["bytes"] is not None
     for attempt in range(TIMING_ATTEMPTS):
         try:
-            timing = _sessions.time_steps(trainer, shape, accumulation, timed, eval_shape)
+            if held_to_budget:
+                _mps.limit(budget)
+            try:
+                timing = _sessions.time_steps(trainer, shape, accumulation, timed, eval_shape)
+            finally:
+                if held_to_budget:
+                    _mps.limit(_mps.CAP["bytes"])
             peak = timing.peak_gpu_allocated_bytes
             if budget is None or peak is None or peak <= budget:
                 if fitting is None or layout.whole < fitting[0]:
@@ -2022,8 +2093,10 @@ def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: i
                 failed = layout.whole
                 more = math.ceil((peak - budget) / figures.per_layer) if figures is not None and figures.per_layer > 0 else layer_count
                 whole = min(failed + more, fitting[0] - 1 if fitting is not None else layer_count)
-        except torch.OutOfMemoryError:
-            torch.cuda.empty_cache()
+        except (torch.OutOfMemoryError, RuntimeError) as error:
+            if not _mps.out_of_memory(error):
+                raise
+            _checkpointing.empty_cache()
             found = f"the timed steps ran out of memory on {shape.text()}"
             failed = layout.whole
             whole = (failed + (fitting[0] if fitting is not None else layer_count) + 1) // 2
@@ -2067,7 +2140,7 @@ def _measure(model, shape) -> tuple[int, int, int, int]:
 
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
     device = next(base.parameters()).device
-    if device.type != "cuda":
+    if device.type not in ("cuda", "mps"):
         raise RuntimeError(f"auto mode measures the GPU's memory to choose the batch, the micro-batch and the "
                            f"checkpointed layers, and the model is on {device}; set Recipe(tokens_per_update=...) "
                            "or Recipe(effective_batch=...), and Overrides(micro_batch=..., checkpointed_layers=...)")
