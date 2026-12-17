@@ -292,7 +292,7 @@ def test_plan_decides_without_training(tiny_model, tokenizer, tmp_path, monkeypa
     assert "checkpoint" in text and "0 of 2 layers" in text
     assert "  selective    0 of 2 layers (recompute their cheap operations only" in text
     data = plan.to_dict()
-    assert json.loads(json.dumps(data))["decisions"][0]["name"] == "loading"
+    assert [d["name"] for d in json.loads(json.dumps(data))["decisions"][:2]] == ["method", "loading"]
     trainer = job.trainer()
     assert trainer.state.global_step == 0
     assert trainer.args.per_device_train_batch_size == 4 and trainer.args.gradient_accumulation_steps == 2
