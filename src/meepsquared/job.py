@@ -461,6 +461,10 @@ class Overrides:
     inside the training process, holding the routed expert stacks once for
     the trainer and for vLLM (see meepsquared._shared_vllm); None, the
     default, with Transformers' generate. qwen3_5_moe models, LoRA or FP8.
+    swap: the person's choice to train an SFT or GRPO job that does not fit
+    the memory it has, swapping, which may be many times slower (see
+    meepsquared._fit); refused on a GPU that shares the system's memory,
+    whose allocations are pinned.
     """
 
     attention: Optional[str] = None
@@ -474,11 +478,12 @@ class Overrides:
     pass_tokens: Optional[int] = None
     vllm: Optional[bool] = None
     milestone_engine: Optional[str] = None
+    swap: Optional[bool] = None
 
     def __post_init__(self):
         if self.milestone_engine not in (None, "vllm"):
             raise ValueError(f"milestone_engine is 'vllm' or not given, not {self.milestone_engine!r}")
-        for name in ("liger", "padding_free", "fused_lora", "compile_layers", "vllm"):
+        for name in ("liger", "padding_free", "fused_lora", "compile_layers", "vllm", "swap"):
             value = getattr(self, name)
             if value is not None and not isinstance(value, bool):
                 raise ValueError(f"{name} must be true or false, not {value!r}")
@@ -567,6 +572,9 @@ class Plan:
     # What the plan measured, with what each measurement depends on, for a later plan of a changed job to reuse
     # (TrainingJob.plan(reuse=...)); None for a plan that keeps none
     measurements: Optional[dict] = None
+    # False for a job that does not fit the memory it has (meepsquared._fit), with the bytes it needs
+    fits: bool = True
+    needed_bytes: Optional[int] = None
 
     def __getitem__(self, name: str) -> Decision:
         for decision in self.decisions:
@@ -586,7 +594,8 @@ class Plan:
                 "free_bytes": self.free_bytes, "decisions": [d.to_dict() for d in self.decisions],
                 "seconds_per_step": self.seconds_per_step, "estimated_seconds": self.estimated_seconds,
                 "peak_gpu_bytes": self.peak_gpu_bytes, "peak_host_bytes": self.peak_host_bytes,
-                "memory_request_bytes": self.memory_request_bytes, "measurements": self.measurements}
+                "memory_request_bytes": self.memory_request_bytes, "measurements": self.measurements,
+                "fits": self.fits, "needed_bytes": self.needed_bytes}
 
     @classmethod
     def from_dict(cls, data: dict) -> "Plan":
@@ -756,6 +765,9 @@ class TrainingJob:
         or a datasets.Dataset, holding conversations ("messages"), prompt and
         completion pairs, or plain text ("text"); for GRPO, prompts.
     task: "sft" or "grpo". method: "lora", "qlora" (4-bit weights), "fp8" or "nvfp4" (Blackwell's FP4).
+        None (in YAML also "auto") is auto mode's: for SFT and GRPO, LoRA where
+        it fits the memory, else QLoRA (see meepsquared._fit); "lora" for the
+        other tasks.
     steps or epochs: how long; one epoch when neither is given.
     rewards: GRPO's reward functions, as TRL takes them, or their names as
         'module:function' or 'file.py:function'.
@@ -819,7 +831,7 @@ class TrainingJob:
     model: Any
     data: Any = None
     task: str = "sft"
-    method: str = "lora"
+    method: Optional[str] = None
     steps: Optional[int] = None
     epochs: Optional[float] = None
     rewards: Optional[list] = None
@@ -845,6 +857,8 @@ class TrainingJob:
     _prepared: Optional[_Prepared] = field(default=None, init=False, repr=False, compare=False)
     # A resumed training's first session's plan (meepsquared._sessions.first_plan), whose batches and layout it keeps
     _first: Optional[dict] = field(default=None, init=False, repr=False, compare=False)
+    # What is loaded, and whether it fits (meepsquared._fit), decided once
+    _fit: Any = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if self.model is None or (isinstance(self.model, str) and not self.model):
@@ -855,8 +869,12 @@ class TrainingJob:
             raise TypeError(f"overrides must be an meepsquared Overrides, not {type(self.overrides).__name__}")
         if self.task not in TASKS:
             raise ValueError(f"task must be one of {TASKS}, not {self.task!r}")
-        if self.method not in METHODS:
-            raise ValueError(f"method must be one of {METHODS}, not {self.method!r}")
+        if self.method == "auto":
+            self.method = None
+        if self.method is None and self.task in ("tagging", "choice"):
+            self.method = "lora"
+        if self.method is not None and self.method not in METHODS:
+            raise ValueError(f"method must be one of {METHODS} or 'auto', not {self.method!r}")
         if self.task != "choice":
             for name in CHOICE_RECIPE:
                 if getattr(self.recipe, name) is not None:
@@ -1124,6 +1142,10 @@ class TrainingJob:
             if self.task == "sft":
                 return self._reuse_sft(earlier, reused_from)
             raise MeasureAgain(f"a {self.task} plan reuses no measurements")
+        if self.task in ("sft", "grpo"):
+            fit = self._fitting()
+            if not fit.fits and not self.overrides.swap:
+                return self._unfitted_plan(fit)
         plan = self._prepare().plan
         if plan.measurements is not None and not any(d.name == "measurements" for d in plan.decisions):
             plan.decisions = _ordered(plan.decisions + [Decision(
@@ -1189,6 +1211,79 @@ class TrainingJob:
                     peak_gpu_bytes=earlier.peak_gpu_bytes, peak_host_bytes=earlier.peak_host_bytes,
                     memory_request_bytes=earlier.memory_request_bytes, measurements=carried)
 
+    def _fitting(self):
+        """What an SFT or GRPO job loads and whether it fits (meepsquared._fit), decided once. A resumed training
+        loads what its first session loaded; a model given loaded, what it is; off a CUDA GPU, or on several, auto
+        mode's method is LoRA, as the memory is not read here."""
+        from meepsquared import _checkpointing, _fit
+
+        if self._fit is not None:
+            return self._fit
+        recipe, overrides = self.recipe, self.overrides
+        length = recipe.max_length if recipe.max_length is not None else MAX_LENGTH
+        given = "the person's"
+        length_given = given if recipe.max_length is not None else "meepsquared's default"
+        if self._first is not None:
+            first = {d["name"]: d for d in self._first["decisions"]}
+            self._fit = _fit.Fit(self._first["method"], first["max_length"]["value"], True, None, None,
+                                 "as the first session loaded it", "as the first session trained")
+            return self._fit
+        if not isinstance(self.model, str):
+            four_bit = bool(getattr(self.model, "is_loaded_in_4bit", False))
+            fp8 = bool(getattr(self.model, "_meepsquared", {}).get("fp8", False))
+            loaded = self.method or ("qlora" if four_bit else "fp8" if fp8 else "lora")
+            self._fit = _fit.Fit(loaded, length, True, None, None, "as the model was loaded", length_given)
+            return self._fit
+        import torch
+
+        world = int(os.environ.get("WORLD_SIZE", 1))
+        if not torch.cuda.is_available() or world > 1:
+            why = "not on a CUDA GPU" if world == 1 else f"{world} processes: Meep²'s split across the GPUs decides"
+            self._fit = _fit.Fit(self.method or "lora", length, True, None, None,
+                                 given if self.method is not None else f"LoRA, auto mode's; the memory is not read "
+                                                                         f"before the load: {why}", length_given)
+            return self._fit
+        index = int(os.environ.get("LOCAL_RANK", 0))
+        free, total = _fit.free_before_load(index)
+        if overrides.vllm:
+            free -= int(_default_grpo("vllm_gpu_memory_utilization") * total)
+        margin = _checkpointing.margin(torch.device("cuda", index), free, total)
+        targets = recipe.targets if recipe.targets is not None else _default_targets()
+        shape = _fit.model_shape(self.model, targets)
+        optimizer = recipe.optimizer if recipe.optimizer is not None else OPTIMIZER
+        methods = ("lora",) if overrides.milestone_engine == "vllm" else _fit.AUTO_METHODS
+        fit = _fit.choose(shape, free, margin, self.method, recipe.max_length, MAX_LENGTH,
+                          recipe.rank if recipe.rank is not None else RANK,
+                          _checkpointing.optimizer_state_bytes(optimizer), liger=overrides.liger is not False,
+                          may_cut=self.task == "sft", methods=methods)
+        if not fit.fits and overrides.swap:
+            fit = dataclasses.replace(fit, swap=_fit.swap_way(index))
+        self._fit = fit
+        return fit
+
+    def _fit_decisions(self, fit) -> list:
+        """The plan's lines for the method and the memory the fit estimated."""
+        decisions = [Decision("method", "method", fit.method, METHOD_NAMES[fit.method], fit.method_reason,
+                              "user" if self.method is not None else "auto")]
+        if fit.need is not None:
+            text = fit.memory_text()
+            if fit.swap:
+                text += f". The person chose to swap: {fit.swap}"
+            decisions.append(Decision("fit", "fits", fit.fits, text,
+                                      "estimated before the load from the model's config; the measurement after "
+                                      "the load decides the batch and the checkpointed layers"))
+        return decisions
+
+    def _unfitted_plan(self, fit) -> Plan:
+        """The plan of a job that does not fit: its method, its length, and what it needs; nothing loaded."""
+        import torch
+
+        index = int(os.environ.get("LOCAL_RANK", 0))
+        decisions = self._fit_decisions(fit) + [
+            Decision("max_length", "tokens", fit.max_length, f"up to {fit.max_length} per example", fit.length_reason)]
+        return Plan(model=self.model, task=self.task, method=fit.method, device=torch.cuda.get_device_name(index),
+                    free_bytes=fit.free, decisions=_ordered(decisions), fits=False, needed_bytes=fit.need.total)
+
     def trainer(self):
         """TRL's SFTTrainer or GRPOTrainer, set up as train() would run it, not trained."""
         return self._prepare().trainer
@@ -1227,6 +1322,12 @@ class TrainingJob:
 
     def _train(self, resume: bool, stop, status, losses_file=None) -> Result:
         import torch
+
+        if not resume and self.task in ("sft", "grpo"):
+            fit = self._fitting()
+            if not fit.fits and not self.overrides.swap:
+                raise RuntimeError(f"this training does not fit the memory it has: it {fit.memory_text()}. "
+                                   "Train it with overrides.swap set to choose that, or lower max_length")
 
         from meepsquared import _batches, _milestones, _sessions, _unified_memory
 
@@ -1382,7 +1483,7 @@ class TrainingJob:
             fp8 = bool(model._meepsquared.get("fp8", False))
             nvfp4 = bool(model._meepsquared.get("nvfp4", False))
             loaded_as = "qlora" if four_bit else "fp8" if fp8 else "nvfp4" if nvfp4 else "lora"
-            if loaded_as != self.method:
+            if self.method is not None and loaded_as != self.method:
                 raise ValueError(f"method={self.method!r}, and the model was loaded for {loaded_as!r}")
             model.max_seq_length = max_length
             loading = [Decision("loading", "loading", "given", "the model as given, loaded by the caller"),
@@ -1397,8 +1498,9 @@ class TrainingJob:
                             f"shard by shard to GPU {local_rank}" if shared else f"to GPU {local_rank}",
                             "the GPU shares the system's memory" if shared else "")]
         # LoRA on the expert stacks needs them as parameters, so with it they stay in 16 bits under QLoRA
-        kwargs = {"max_seq_length": max_length, "load_in_4bit": self.method == "qlora",
-                  "load_in_fp8": self.method == "fp8", "load_in_nvfp4": self.method == "nvfp4",
+        method = self._fitting().method
+        kwargs = {"max_seq_length": max_length, "load_in_4bit": method == "qlora",
+                  "load_in_fp8": method == "fp8", "load_in_nvfp4": method == "nvfp4",
                   "experts_4bit": not self.recipe.experts}
         if overrides.attention is not None:
             kwargs["attn_implementation"] = overrides.attention
@@ -1649,12 +1751,19 @@ class TrainingJob:
         output = self._output(self.model)
         # A resumed training: the first session's decisions, by name
         first = {d["name"]: d for d in self._first["decisions"]} if self._first is not None else None
+        fit = self._fitting()
+        method = fit.method
+        fit_decisions = self._fit_decisions(fit)
         dataset = source = eval_source = None
         if self.task == "sft":
             # The data is preprocessed (tokenized, checked, cut) before the model loads: by the caller, into
-            # the folder given as `preprocessed`, else here, into the output folder
+            # the folder given as `preprocessed`, else here, into the output folder. A length the fit lowered
+            # cuts the data again, here
             folder = self.preprocessed
-            if folder is None:
+            if fit.max_length != (recipe.max_length if recipe.max_length is not None else MAX_LENGTH):
+                cut = dataclasses.replace(self, recipe=dataclasses.replace(recipe, max_length=fit.max_length))
+                folder = _preprocess.preprocess(cut, Path(output) / PREPROCESSED, say=_say).folder
+            elif folder is None:
                 folder = _preprocess.preprocess(self, Path(output) / PREPROCESSED, say=_say).folder
             report = _preprocess.report_of(folder)
             kind, source, eval_source, rows = report["kind"], report["source"], report["eval_source"], report["rows"]
@@ -1663,16 +1772,17 @@ class TrainingJob:
             kind, columns = data_format(dataset.column_names, self.task)
             rows = len(dataset)
         rewards = [load_reward(r) for r in self.rewards] if self.rewards else None
-        max_length = recipe.max_length if recipe.max_length is not None else MAX_LENGTH
+        max_length = fit.max_length
 
         model, tokenizer, decisions = self._load(max_length)
+        decisions.extend(fit_decisions)
         base_dtype = model.get_input_embeddings().weight.dtype
         dtype_name = str(base_dtype).removeprefix("torch.")
         device = next(model.parameters()).device
         weights = {"lora": f"{dtype_name}", "qlora": f"4-bit NF4, computing in {dtype_name}",
                    "fp8": f"FP8 e4m3, computing in {dtype_name}",
-                   "nvfp4": f"NVFP4 weights and inputs (Transformer Engine), computing in {dtype_name}"}[self.method]
-        decisions.append(Decision("weights", "weights", self.method, weights, f"method {self.method}"))
+                   "nvfp4": f"NVFP4 weights and inputs (Transformer Engine), computing in {dtype_name}"}[method]
+        decisions.append(Decision("weights", "weights", method, weights, f"method {method}"))
 
         # Counted before LoRA; a 4-bit weight packs two parameters in a byte, and its quant_state has its shape
         parameters = sum(p.quant_state.shape.numel() if getattr(p, "quant_state", None) is not None else p.numel()
@@ -2031,7 +2141,7 @@ class TrainingJob:
         decisions.append(Decision("max_length", "tokens", max_length,
                                   f"up to {max_length} per example"
                                   + (", prompt and completion" if self.task == "grpo" else ""),
-                                  "as given" if recipe.max_length is not None else "TRL's SFTConfig default"))
+                                  "as given" if recipe.max_length is not None else fit.length_reason))
         if self.task == "grpo":
             decisions.append(_decide("generations", "generations", recipe.generations, generations, str,
                                      "TRL's default"))
@@ -2332,7 +2442,7 @@ class TrainingJob:
                                             self._first["memory_request_bytes"])
         device_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "the CPU"
         plan = Plan(model=self.model if isinstance(self.model, str) else str(model.config._name_or_path),
-                    task=self.task, method=self.method, device=device_name, free_bytes=free_bytes,
+                    task=self.task, method=method, device=device_name, free_bytes=free_bytes,
                     decisions=_ordered(decisions), seconds_per_step=seconds_per_step, estimated_seconds=estimated,
                     peak_gpu_bytes=peak_gpu, peak_host_bytes=peak_host, memory_request_bytes=request,
                     measurements=({"task": "sft", "format": SFT_MEASUREMENTS, "job": self._placement_free(),
@@ -2350,7 +2460,7 @@ TIMING_ATTEMPTS = 10
 RESUMED = ("micro_batch", "checkpointed_layers", "selective_layers", "duration", "memory", "milestones")
 
 # The order of the plan's lines: how the model runs, then how it learns, then what it learns from
-ORDER = ["gpus", "loading", "allocator_cap", "weights", "attention", "padding_free", "liger", "fused_lora", "compile_layers",
+ORDER = ["gpus", "method", "fit", "loading", "allocator_cap", "weights", "attention", "padding_free", "liger", "fused_lora", "compile_layers",
          "checkpointed_layers", "selective_layers", "allocator", "vllm", "tokens_per_update", "effective_batch",
          "micro_batch",
          "accumulation", "order", "rank",
@@ -2377,6 +2487,19 @@ def _ordered(decisions: list) -> list:
     if unknown:
         raise RuntimeError(f"the plan has no place for the decisions {unknown}; add them to ORDER in meepsquared.job")
     return sorted(decisions, key=lambda d: ORDER.index(d.name))
+
+
+def _default_grpo(name: str):
+    """GRPOConfig's default for the field."""
+    from trl import GRPOConfig
+
+    return _default(GRPOConfig, name)
+
+
+def _default_targets() -> list:
+    from meepsquared.models import DEFAULT_TARGETS
+
+    return DEFAULT_TARGETS
 
 
 def _default(config_cls, name: str):

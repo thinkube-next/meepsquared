@@ -63,7 +63,7 @@ def test_the_job_is_data_and_back(tmp_path):
                       recipe=m2.Recipe(rank=32, learning_rate=2e-4, schedule="cosine", tokens_per_update="auto"),
                       overrides=m2.Overrides(checkpointed_layers=8, compile_layers=False))
     data = job.to_dict()
-    assert data == {"model": "org/model", "data": "org/data", "task": "sft", "method": "lora", "steps": 10,
+    assert data == {"model": "org/model", "data": "org/data", "task": "sft", "steps": 10,
                     "split": "train", "recipe": {"rank": 32, "learning_rate": 2e-4, "schedule": "cosine",
                                                  "tokens_per_update": "auto"},
                     "overrides": {"compile_layers": False, "checkpointed_layers": 8}}
