@@ -27,10 +27,13 @@ own GPU with its own copy of the model, the adapter and the head, made equal
 at the start. An update's effective_batch questions are shared out among the
 processes by their cost (Schedule): the costliest first, each to the process
 with the least so far, so the step, which waits for the slowest process, is
-as short as the questions allow. Before the optimizer step the gradients of
-the adapter and the head are summed among the processes (sum_gradients), and
-each process then makes the same step: the update is the one a single GPU
-makes from the same questions, whichever process read which.
+as short as the questions allow. Each pack's gradients are added, in float64,
+to the process's own sums (accumulate); before the optimizer step those sums
+are added among the processes, in float64, and made the gradients
+(sum_gradients), and each process then makes the same step. A sum in float64
+does not depend on its order at the precision of the gradients, so the update
+is the one a single GPU makes from the same questions, whichever process read
+which and in which order. One GPU sums the same way.
 A milestone's rows are shared out the same way and its answers gathered.
 
 A checkpoint holds the adapter, the head, the optimizer, the scheduler and the
@@ -250,6 +253,8 @@ class ChoiceTrainer(Trainer):
         super().__init__(*args, **kwargs)
         self.settings = settings
         self._start_folder = None
+        # Each trained parameter's gradient summed in float64 since the last step (accumulate)
+        self._sums = {}
         # {group: [sum of the questions' losses, questions]} since the last log
         self._group_losses = {}
         # {evaluation row: its loss} of the evaluation running
@@ -264,8 +269,8 @@ class ChoiceTrainer(Trainer):
             self.accelerator.prepare_model = lambda model, device_placement=None, evaluation_mode=False: model
 
     def _sum_gradients(self) -> None:
-        if self.settings["gpus"] > 1:
-            sum_gradients(list(self.model.trainable().values()))
+        if self._sums:
+            sum_gradients(list(self.model.trainable().values()), self._sums, self.settings["gpus"])
 
     def _clip_grad_norm(self, model):
         self._sum_gradients()
@@ -303,6 +308,7 @@ class ChoiceTrainer(Trainer):
                         totals[1] += 1
                 loss = torch.stack(losses).sum() / s["effective_batch"]
                 self.accelerator.backward(loss)
+                accumulate(list(chooser.trainable().values()), self._sums)
                 total = total + loss.detach()
         return total
 
@@ -743,22 +749,44 @@ def _device():
     return torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
 
 
-def sum_gradients(parameters: list) -> None:
-    """Each parameter's gradient summed over the processes of the launch, in place. A parameter no process has a
-    gradient for keeps none, so that the optimizer leaves it as one GPU would (the adapter during the head-only
-    questions); one that some processes lack a gradient for counts zero there."""
-    import torch.distributed as dist
+def accumulate(parameters: list, sums: dict) -> None:
+    """Each parameter's gradient added, in float64, to its sum in `sums` (by id), and taken off the parameter."""
+    with torch.no_grad():
+        for p in parameters:
+            if p.grad is None:
+                continue
+            if id(p) in sums:
+                sums[id(p)].add_(p.grad.to(torch.float64))
+            else:
+                sums[id(p)] = p.grad.to(torch.float64)
+            p.grad = None
 
-    device = parameters[0].device
-    found = torch.tensor([p.grad is not None for p in parameters], dtype=torch.int32, device=device)
-    dist.all_reduce(found, op=dist.ReduceOp.MAX)
-    summed = [p for p, f in zip(parameters, found.tolist()) if f]
-    for dtype in sorted({p.dtype for p in summed}, key=str):
-        group = [p for p in summed if p.dtype == dtype]
-        flat = torch.cat([(p.grad if p.grad is not None else torch.zeros_like(p)).reshape(-1) for p in group])
-        dist.all_reduce(flat)
-        for p, part in zip(group, flat.split([p.numel() for p in group])):
-            p.grad = part.view_as(p)
+
+def sum_gradients(parameters: list, sums: dict, gpus: int) -> None:
+    """Each parameter's gradient made from its float64 sum (accumulate), summed over the gpus processes of the
+    launch in float64, in its own dtype; `sums` is emptied. A parameter no process has a sum for keeps no gradient,
+    so that the optimizer leaves it as one GPU would (the adapter during the head-only questions); one that some
+    processes lack a sum for counts zero there."""
+    if gpus > 1:
+        import torch.distributed as dist
+
+        device = parameters[0].device
+        found = torch.tensor([id(p) in sums for p in parameters], dtype=torch.int32, device=device)
+        dist.all_reduce(found, op=dist.ReduceOp.MAX)
+        summed = [p for p, f in zip(parameters, found.tolist()) if f]
+        if summed:
+            flat = torch.cat([(sums[id(p)] if id(p) in sums else torch.zeros_like(p, dtype=torch.float64)).reshape(-1)
+                              for p in summed])
+            dist.all_reduce(flat)
+            parts = flat.split([p.numel() for p in summed])
+        else:
+            parts = []
+    else:
+        summed = [p for p in parameters if id(p) in sums]
+        parts = [sums[id(p)] for p in summed]
+    for p, part in zip(summed, parts):
+        p.grad = part.view_as(p).to(p.dtype)
+    sums.clear()
 
 
 def _most(values: list) -> list:
@@ -793,15 +821,14 @@ def _time_sums(chooser) -> float:
     """The median seconds of summing the adapter's and the head's gradients among the GPUs, timed TIMED_SUMS
     times after one to warm up; the gradients are cleared after."""
     parameters = list(chooser.trainable().values())
-    for p in parameters:
-        p.grad = torch.zeros_like(p)
     times = []
     cuda = parameters[0].device.type == "cuda"
     for i in range(TIMED_SUMS + 1):
         if cuda:
             torch.cuda.synchronize()
+        sums = {id(p): torch.zeros_like(p, dtype=torch.float64) for p in parameters}
         began = time.perf_counter()
-        sum_gradients(parameters)
+        sum_gradients(parameters, sums, gpus=2)
         if cuda:
             torch.cuda.synchronize()
         if i:
@@ -905,8 +932,7 @@ def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
             if _most([1.0 if short else 0.0])[0]:
                 return None
             read = clock()
-            if gpus > 1:
-                sum_gradients(trained)
+            trainer._sum_gradients()
             if max_norm and max_norm > 0:
                 torch.nn.utils.clip_grad_norm_(trained, max_norm)
             optimizer.step()
@@ -927,6 +953,7 @@ def time_updates(trainer, schedule: Schedule, updates: list) -> dict:
             for parameter, saved in zip(trained, kept):
                 parameter.copy_(saved)
                 parameter.grad = None
+        trainer._sums.clear()
         del optimizer
         for p in chooser.adapter():
             p.requires_grad_(True)
