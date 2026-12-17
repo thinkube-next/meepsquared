@@ -45,6 +45,8 @@ def parser() -> argparse.ArgumentParser:
                                              "JSON each; needs --status-file")
     train.add_argument("--stop-file", help="when this file exists, stop at the end of the step with a checkpoint "
                                            "(exit code 75)")
+    train.add_argument("--merged", help="when the training completes, also save the base model with the adapter "
+                                        "merged into 16-bit weights in this folder, from the model in memory")
     train.add_argument("--resume", action="store_true",
                        help="continue from the latest checkpoint in the job's output folder")
     preprocess = commands.add_parser("preprocess", help="tokenize, check and cut an SFT job's data once, into a "
@@ -71,9 +73,9 @@ def main(argv: Optional[list] = None) -> int:
         return _preprocess(args)
     if args.command == "score":
         return _score(args)
-    if args.plan_only and (args.status_file or args.stop_file or args.resume or args.losses_file):
-        command.error("--plan-only trains nothing; --status-file, --losses-file, --stop-file and --resume are for a "
-                      "training")
+    if args.plan_only and (args.status_file or args.stop_file or args.resume or args.losses_file or args.merged):
+        command.error("--plan-only trains nothing; --status-file, --losses-file, --stop-file, --resume and --merged "
+                      "are for a training")
     if args.losses_file and not args.status_file:
         command.error("--losses-file needs --status-file: the losses are written with the training's status")
     try:
@@ -142,6 +144,8 @@ def _train(args) -> int:
                        stop_on_sigterm=True, losses_file=args.losses_file)
     if not result.paused:
         result.save(result.output)
+        if args.merged:
+            result.save(args.merged, merged=True)
     if not _sessions.main_process():
         return PAUSED if result.paused else 0
     if args.json:
@@ -152,7 +156,8 @@ def _train(args) -> int:
     else:
         loss = f"{result.final_loss:.4f}" if result.final_loss is not None else "none logged"
         print(f"meepsquared: trained {result.steps} steps in {result.seconds:.0f} s, final loss {loss}; "
-              f"adapter saved in {result.output}", flush=True)
+              f"adapter saved in {result.output}" + (f", merged model in {args.merged}" if args.merged else ""),
+              flush=True)
     return PAUSED if result.paused else 0
 
 

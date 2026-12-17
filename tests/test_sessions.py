@@ -136,10 +136,18 @@ def test_the_command_stops_with_the_stop_file_and_resumes(tokenizer, tmp_path, m
     assert not (output / "adapter_model.safetensors").exists()
 
     stop.unlink()
-    assert cli.main(args + ["--resume"]) == 0
+    merged = tmp_path / "merged"
+    assert cli.main(args + ["--resume", "--merged", str(merged)]) == 0
     written = json.loads(status.read_text())
     assert written["state"] == "completed" and written["step"] == STEPS and written["error"] is None
     assert (output / "adapter_model.safetensors").exists()
+    # The completed training's model, merged, beside its adapter
+    assert (merged / "config.json").exists() and list(merged.glob("*.safetensors"))
+
+
+def test_a_plan_has_no_merged_model():
+    with pytest.raises(SystemExit):
+        cli.main(["train", "job.yaml", "--plan-only", "--merged", "out"])
 
 
 def test_the_status_file_follows_the_training(tokenizer, tmp_path, monkeypatch):
