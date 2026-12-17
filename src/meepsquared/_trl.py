@@ -211,6 +211,12 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
                 # stops compiling after 8; padded to a multiple of 128, lengths up to
                 # 1024 take at most 8 values
                 args.pad_to_multiple_of = COMPILED_PAD_MULTIPLE
+            if (kind == "sft" and next(model.parameters()).device.type == "mps" and not args.padding_free
+                    and "pad_to_multiple_of" not in given):
+                # Apple's GPU builds and keeps a Metal graph for each new shape: a padded batch of each length adds
+                # graphs that are never freed, and the process grew from 6 to 15 GB over 18 steps of
+                # Qwen3-0.6B on no_robots; padded to a multiple of 128, lengths up to 1024 take at most 8 values
+                args.pad_to_multiple_of = COMPILED_PAD_MULTIPLE
             if "use_liger_kernel" not in given:
                 args.use_liger_kernel = info["liger"]
             if (args.use_liger_kernel and "liger_kernel_config" not in given

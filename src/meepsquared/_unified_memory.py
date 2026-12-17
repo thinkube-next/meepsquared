@@ -139,7 +139,18 @@ def shards_to_gpu(device: str = "cuda:0"):
 
 
 def job_cores() -> int:
-    """The CPU cores this process may use: its affinity, within its cgroup's CPU quota."""
+    """The CPU cores this process may use: its affinity, within its cgroup's CPU quota.
+
+    macOS has no CPU affinity: every core, unless this process runs other
+    Python threads. The data is preprocessed in forked processes, and on macOS
+    a child forked while another thread holds a lock waits for it forever
+    (seen in the test suite: the child stuck in an at-fork handler); with
+    other threads running, the data is preprocessed in this process alone.
+    """
+    if not hasattr(os, "sched_getaffinity"):
+        import threading
+
+        return 1 if threading.active_count() > 1 else os.cpu_count() or 1
     cores = len(os.sched_getaffinity(0))
     try:
         with open("/sys/fs/cgroup/cpu.max") as f:

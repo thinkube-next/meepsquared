@@ -30,6 +30,7 @@
   which memory_request gives what a job should ask for.
 """
 
+import contextlib
 import copy
 import dataclasses
 import datetime
@@ -346,10 +347,13 @@ def resident_bytes() -> int:
 
 
 def peak_resident_bytes() -> int:
-    """The most resident memory the process has held since it started: ru_maxrss, in KiB on Linux."""
+    """The most resident memory the process has held since it started: ru_maxrss, in KiB on Linux, in bytes on
+    macOS."""
     import resource
+    import sys
 
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    maxrss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return maxrss if sys.platform == "darwin" else maxrss * 1024
 
 
 def language_model_inputs(shape, device) -> dict:
@@ -381,17 +385,19 @@ def time_steps(trainer, shape, accumulation: int, steps: int, eval_shape=None,
     import torch
     from transformers import Trainer
 
-    from meepsquared import _unified_memory
+    from meepsquared import _checkpointing, _mps, _unified_memory
 
     model = trainer.model
     args = trainer.args
     device = next(model.parameters()).device
     on_gpu = device.type == "cuda"
+    on_mps = device.type == "mps"
     shared = on_gpu and _unified_memory.shares_system_memory(device.index if device.index is not None else 0)
     trained = [p for p in model.parameters() if p.requires_grad]
     kept = [p.detach().clone() for p in trained]
     cpu_rng = torch.random.get_rng_state()
     cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    mps_rng = torch.mps.get_rng_state() if on_mps else None
     was_training = model.training
     optimizer_cls, optimizer_kwargs = Trainer.get_optimizer_cls_and_kwargs(args, model)
     optimizer = optimizer_cls(trained, **optimizer_kwargs)
@@ -418,15 +424,20 @@ def time_steps(trainer, shape, accumulation: int, steps: int, eval_shape=None,
             trainer.compute_loss(model, dict(eval_inputs))
 
     def timed(run) -> float:
-        if on_gpu:
-            torch.cuda.synchronize(device)
+        _checkpointing.synchronize(device)
         start = time.perf_counter()
         run()
-        if on_gpu:
-            torch.cuda.synchronize(device)
+        _checkpointing.synchronize(device)
         return time.perf_counter() - start
 
     host_holds_gpu = None
+    # In mixed precision the training's forward is Accelerate's, which turns the outputs to float32 (a float32 copy
+    # of the logits where no fused loss spares them): the timed steps run the same forward
+    forward_given = model.__dict__.get("forward")
+    if getattr(trainer.accelerator, "native_amp", False):
+        from accelerate.utils import convert_outputs_to_fp32
+
+        model.forward = convert_outputs_to_fp32(model.forward)
     model.train()
     try:
         if on_gpu:
@@ -435,15 +446,23 @@ def time_steps(trainer, shape, accumulation: int, steps: int, eval_shape=None,
             reserved_before = torch.cuda.memory_reserved(device)
         if shared:
             resident_before = resident_bytes()
-        for _ in range(TIMING_WARMUP):
-            step()
-        seconds = statistics.median(timed(step) for _ in range(steps))
-        forward_seconds = None
-        if eval_inputs is not None:
-            model.eval()
-            forward_seconds = statistics.median(timed(forward) for _ in range(steps))
+        # MPS keeps no peak: it is sampled (meepsquared._mps.Peak)
+        with (_mps.Peak() if on_mps else contextlib.nullcontext()) as sampled:
+            for _ in range(TIMING_WARMUP):
+                step()
+            seconds = statistics.median(timed(step) for _ in range(steps))
+            forward_seconds = None
+            if eval_inputs is not None:
+                model.eval()
+                forward_seconds = statistics.median(timed(forward) for _ in range(steps))
         peak_gpu = torch.cuda.max_memory_reserved(device) if on_gpu else None
         peak_allocated = torch.cuda.max_memory_allocated(device) if on_gpu else None
+        if on_mps:
+            # The GPU's allocations are the process's own memory on a Mac; the driver's figure counts the cache
+            peak_allocated = sampled.bytes
+            peak_gpu = max(sampled.bytes, _mps.driver_held())
+            # Metal's buffers come from the Mac's one memory, and the resident memory (ru_maxrss) leaves them out
+            host_holds_gpu = False
         if shared:
             # The GPU's allocations count in the process's resident memory when it grew by at least half of them
             grown = torch.cuda.memory_reserved(device) - reserved_before
@@ -462,9 +481,15 @@ def time_steps(trainer, shape, accumulation: int, steps: int, eval_shape=None,
         torch.random.set_rng_state(cpu_rng)
         if cuda_rng is not None:
             torch.cuda.set_rng_state_all(cuda_rng)
+        if mps_rng is not None:
+            torch.mps.set_rng_state(mps_rng)
         model.train(was_training)
-        if on_gpu:
-            torch.cuda.empty_cache()
+        if forward_given is not None:
+            model.forward = forward_given
+        else:
+            model.__dict__.pop("forward", None)
+        if on_gpu or on_mps:
+            _checkpointing.empty_cache()
     return Timing(seconds, forward_seconds, peak_gpu, peak_host, host_holds_gpu, peak_allocated)
 
 

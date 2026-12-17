@@ -19,6 +19,7 @@ meepsquared turns it on when it is imported, unless something else decided:
   segments with it);
 - not when PYTORCH_ALLOC_CONF or PYTORCH_CUDA_ALLOC_CONF is already set: the
   user's setting stands;
+- not on macOS, whose MPS allocator has no expandable segments;
 - not on Windows or under WSL, where PyTorch does not support it, nor on an
   NVIDIA Jetson board, whose driver refuses the virtual-memory calls it is
   built on. The DGX Spark's GB10 supports them.
@@ -49,6 +50,8 @@ def _unsupported_platform() -> str:
     """Why this platform cannot use expandable segments, or "" when it can."""
     if os.name == "nt":
         return "Windows"
+    if sys.platform == "darwin":
+        return "macOS: PyTorch's MPS allocator has no expandable segments"
     try:
         if "microsoft" in os.uname().release.lower():
             return "WSL"
