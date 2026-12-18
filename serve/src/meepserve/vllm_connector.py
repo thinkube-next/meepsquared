@@ -1,7 +1,7 @@
 # Copyright Alejandro Martínez Corriá and the Thinkube contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""LastStateConnector: vLLM 0.32's ExampleHiddenStatesConnector, saving only the cache block that holds a request's
+"""LastStateConnector: vLLM 0.35's ExampleHiddenStatesConnector, saving only the cache block that holds a request's
 last prompt token.
 
 The example connector saves the extracted state of every prompt token, a

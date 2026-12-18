@@ -29,7 +29,7 @@ bfloat16; "bf16", bfloat16.
 Generation (generate): the base alone, or with an adapter, greedy or
 sampled, as vLLM generates.
 
-vLLM 0.32's interfaces this rests on: LLM(speculative_config=
+vLLM 0.35's interfaces this rests on: LLM(speculative_config=
 {"method": "extract_hidden_states", "num_speculative_tokens": 1, ...},
 kv_transfer_config=KVTransferConfig(kv_connector=
 "ExampleHiddenStatesConnector", ...)); per-request paths through
