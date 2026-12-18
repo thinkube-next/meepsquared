@@ -530,11 +530,11 @@ class Chooser(nn.Module):
 
         def wrap(index: int, forward: Callable) -> Callable:
             def checkpointed(*args, **kwargs):
-                cache = kwargs.get("past_key_values")
+                cache = kwargs.get("cache")
                 if cache is None:
                     cache = next((a for a in args if isinstance(a, Cache)), None)
                 if cache is None:
-                    raise ValueError(f"decoder layer {index} was given no cache (past_key_values), which a choice "
+                    raise ValueError(f"decoder layer {index} was given no cache, which a choice "
                                      "reading passes to every layer")
                 # A layer with no entry of its own (one that reads another layer's keys and values) writes none
                 before = copy.copy(cache.layers[index]) if index < len(cache.layers) else None
@@ -587,7 +587,7 @@ class Chooser(nn.Module):
         relative = torch.tensor([rl + [0] * (width - len(rl)) for rl in relatives], device=device)
         position = torch.tensor([[lengths[q]] * width for q in rows], device=device) + relative
         masks = self._masks(pads, lengths, longest, rows, segment, relative)
-        h = self.decoder(input_ids=x, attention_mask=masks, position_ids=position, past_key_values=c,
+        h = self.decoder(input_ids=x, attention_mask=masks, position_ids=position, cache=c,
                          use_cache=True).last_hidden_state
         return h[torch.tensor([r for r, _ in ends], device=device), torch.tensor([e for _, e in ends], device=device)]
 
@@ -606,7 +606,7 @@ class Chooser(nn.Module):
         found = {}
         # Training: each layer is read again in the backward pass, not kept
         with self._layer_checkpoints() if grad else contextlib.nullcontext():
-            cache = self.decoder(input_ids=x, attention_mask=m, position_ids=position, use_cache=True).past_key_values
+            cache = self.decoder(input_ids=x, attention_mask=m, position_ids=position, use_cache=True).cache
             passes = [self._pass(cache, pads, lengths, longest, questions, group) for group in groups]
         for group, states in zip(groups, passes):
             i = 0
