@@ -113,11 +113,10 @@ def test_the_policy_keeps_the_products_and_recomputes_the_rest(tiny_model):
     seen = observe(model)
     loss_and_gradients(model)
     aten = torch.ops.aten
-    forward = [(op, decision) for recompute, op, decision in seen if not recompute]
-    recomputed = [(op, decision) for recompute, op, decision in seen if recompute]
-    # The recompute runs again (in reverse layer order, and stopping once the backward has what it needs),
-    # and decides every operation it meets as the forward did
-    assert recomputed and set(recomputed) <= set(forward)
+    # PyTorch asks the policy in the forward only: the recompute takes each operation's decision from the forward,
+    # by its order (torch.utils.checkpoint, SelectiveCheckpointContext)
+    assert seen and not any(recompute for recompute, _, _ in seen)
+    forward = [(op, decision) for _, op, decision in seen]
     kept = {op for op, decision in forward if decision is CheckpointPolicy.MUST_SAVE}
     assert aten.mm.default in kept or aten.addmm.default in kept
     assert kept & {aten._scaled_dot_product_flash_attention_for_cpu.default, aten.bmm.default}

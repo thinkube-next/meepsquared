@@ -18,6 +18,12 @@ capped at the memory the system has available less HEADROOM: what the page
 cache needs for the files a training reads and writes, and the growth of the
 machine's own daemons, which do not grow with the machine. An overflow is then
 PyTorch's OutOfMemoryError in this process, which a plan or a caller can act on.
+A container's memory cgroup does not hold the GPU's memory: on a GB10 a
+container limited to 4 GiB allocates 8 GiB with PyTorch and its cgroup counts
+0.4 GiB. What limits a container's GPU memory is the GPU's: HAMi-core, which
+the Thinkube Scheduler puts into a job that shares a GPU, reports its limit as
+the GPU's total memory. So the cap is the system's available memory less the
+headroom, and never more than the GPU's total memory.
 """
 
 import contextlib
@@ -33,12 +39,15 @@ def shares_system_memory(device: int = 0) -> bool:
 
 
 def available_memory() -> int:
-    """The system's MemAvailable, in bytes: what the kernel can give without swapping, the page cache included."""
+    """What the system can give without swapping, in bytes: its MemAvailable, the page cache included."""
     with open("/proc/meminfo") as f:
         for line in f:
             if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) * 1024
-    raise RuntimeError("/proc/meminfo has no MemAvailable line")
+                system = int(line.split()[1]) * 1024
+                break
+        else:
+            raise RuntimeError("/proc/meminfo has no MemAvailable line")
+    return system
 
 
 def allocator_cap(available: int, total: int) -> int:

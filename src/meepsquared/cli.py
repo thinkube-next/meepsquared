@@ -5,6 +5,9 @@
 
     meepsquared train job.yaml               prints the plan, trains, and saves the adapter in the job's output folder
     meepsquared train job.yaml --plan-only   prints the plan and stops; nothing is trained
+    meepsquared score FOLDER DATA --output OUT
+                                        answers DATA's questions with the choice model saved in FOLDER and
+                                        writes answers.jsonl and scores.json in OUT (see meepsquared.chooser)
     --json                              prints the plan and the result as JSON, for a platform to read
     --status-file STATUS.json           writes the training's state there as it goes (see meepsquared._sessions)
     --losses-file LOSSES.jsonl          appends each logged loss and evaluation loss there, a line of JSON each
@@ -22,6 +25,7 @@ paths in it (data, reward files) are read from the current directory.
 import argparse
 import json
 import sys
+import time
 import traceback
 from typing import Optional
 
@@ -41,6 +45,8 @@ def parser() -> argparse.ArgumentParser:
                                              "JSON each; needs --status-file")
     train.add_argument("--stop-file", help="when this file exists, stop at the end of the step with a checkpoint "
                                            "(exit code 75)")
+    train.add_argument("--merged", help="when the training completes, also save the base model with the adapter "
+                                        "merged into 16-bit weights in this folder, from the model in memory")
     train.add_argument("--resume", action="store_true",
                        help="continue from the latest checkpoint in the job's output folder")
     preprocess = commands.add_parser("preprocess", help="tokenize, check and cut an SFT job's data once, into a "
@@ -50,6 +56,13 @@ def parser() -> argparse.ArgumentParser:
                                                           "its key; found there when made before from the same inputs")
     preprocess.add_argument("--json", action="store_true", help="print the outcome as JSON: folder, key, found, "
                                                                 "report")
+    score = commands.add_parser("score", help="answer a file of choice questions with a trained choice model and "
+                                              "count the right answers, by group")
+    score.add_argument("folder", help="the folder a choice training saved, or one of its milestones")
+    score.add_argument("data", help="a .jsonl or .parquet file of questions, each with its right candidates")
+    score.add_argument("--output", required=True, help="the folder answers.jsonl and scores.json are written to")
+    score.add_argument("--model", help="the base model's path or id, when not the one the training named")
+    score.add_argument("--json", action="store_true", help="print the scores as JSON")
     return command
 
 
@@ -58,9 +71,11 @@ def main(argv: Optional[list] = None) -> int:
     args = command.parse_args(argv)
     if args.command == "preprocess":
         return _preprocess(args)
-    if args.plan_only and (args.status_file or args.stop_file or args.resume or args.losses_file):
-        command.error("--plan-only trains nothing; --status-file, --losses-file, --stop-file and --resume are for a "
-                      "training")
+    if args.command == "score":
+        return _score(args)
+    if args.plan_only and (args.status_file or args.stop_file or args.resume or args.losses_file or args.merged):
+        command.error("--plan-only trains nothing; --status-file, --losses-file, --stop-file, --resume and --merged "
+                      "are for a training")
     if args.losses_file and not args.status_file:
         command.error("--losses-file needs --status-file: the losses are written with the training's status")
     try:
@@ -84,6 +99,30 @@ def _preprocess(args) -> int:
     return 0
 
 
+def _score(args) -> int:
+    from meepsquared.chooser import MeepChooser, progress_text
+
+    chooser = MeepChooser.from_pretrained(args.folder, model=args.model)
+    began = time.time()
+
+    def progress(done, counts):
+        # Every 100 rows, the share right so far, overall and by group; on stderr, so --json's stdout stays one line
+        if done % 100 == 0:
+            print(f"meepsquared: {done} answered, {time.time() - began:.0f} s; right so far: "
+                  f"{progress_text(counts)}", file=sys.stderr, flush=True)
+
+    scores = chooser.score(args.data, args.output, progress)
+    if args.json:
+        print(json.dumps(scores), flush=True)
+    else:
+        right = sum(s["right"] for s in scores.values())
+        total = sum(s["of"] for s in scores.values())
+        for group, s in scores.items():
+            print(f"{group}: {s['right']} of {s['of']} right ({s['right'] / s['of']:.1%})")
+        print(f"meepsquared: {right} of {total} right ({right / total:.1%}); answers in {args.output}", flush=True)
+    return 0
+
+
 def _train(args) -> int:
     from meepsquared import _sessions
     from meepsquared.job import TrainingJob
@@ -91,16 +130,24 @@ def _train(args) -> int:
     if args.status_file is not None and _sessions.main_process():
         _sessions.Status(args.status_file).update()
     job = TrainingJob.from_yaml(args.job)
+    # In a launch of several processes each makes the plan, and the first one prints it
     if args.plan_only:
         plan = job.plan()
-        print(json.dumps(plan.to_dict(), indent=2) if args.json else plan, flush=True)
+        if _sessions.main_process():
+            print(json.dumps(plan.to_dict(), indent=2) if args.json else plan, flush=True)
         return 0
     if args.json:
-        print(json.dumps({"plan": job.plan().to_dict()}), flush=True)
+        plan = job.plan()
+        if _sessions.main_process():
+            print(json.dumps({"plan": plan.to_dict()}), flush=True)
     result = job.train(resume=args.resume, stop_file=args.stop_file, status_file=args.status_file,
                        stop_on_sigterm=True, losses_file=args.losses_file)
     if not result.paused:
         result.save(result.output)
+        if args.merged:
+            result.save(args.merged, merged=True)
+    if not _sessions.main_process():
+        return PAUSED if result.paused else 0
     if args.json:
         print(json.dumps({"result": result.to_dict()}), flush=True)
     elif result.paused:
@@ -109,7 +156,8 @@ def _train(args) -> int:
     else:
         loss = f"{result.final_loss:.4f}" if result.final_loss is not None else "none logged"
         print(f"meepsquared: trained {result.steps} steps in {result.seconds:.0f} s, final loss {loss}; "
-              f"adapter saved in {result.output}", flush=True)
+              f"adapter saved in {result.output}" + (f", merged model in {args.merged}" if args.merged else ""),
+              flush=True)
     return PAUSED if result.paused else 0
 
 

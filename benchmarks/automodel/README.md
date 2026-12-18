@@ -15,7 +15,7 @@ Run each recipe in a new container: AutoModel saves a checkpoint at the end
 of a run and the next run in the same directory resumes from it.
 
 ```bash
-docker run --rm --gpus all --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
+podman run --rm --device nvidia.com/gpu=all --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
   -e HF_TOKEN -v "$PWD:/work" -w /opt/Automodel nvcr.io/nvidia/nemo-automodel:26.08 \
   automodel /work/llama3_1_8b_no_robots_lora_spark.yaml
 ```

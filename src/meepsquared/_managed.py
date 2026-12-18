@@ -1,0 +1,83 @@
+# Copyright Alejandro Martínez Corriá and the Thinkube contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""PyTorch's allocations in CUDA managed memory, for a training the person chose to swap.
+
+On a GPU with memory of its own, memory from cudaMallocManaged may be more than the GPU has: the pages the GPU
+lacks stay in the host's memory and move over PCIe as they are used, and the host's memory may swap in turn. So a
+training that does not fit trains, many times slower. PyTorch takes an allocator from a shared library
+(torch.cuda.memory.CUDAPluggableAllocator); this module builds a small one with the machine's C compiler, which
+Triton needs as well, and gives it the addresses of cudaMallocManaged and cudaFree of the CUDA runtime PyTorch has
+loaded, so that it links to no CUDA library of its own. It must be installed before PyTorch's first allocation on
+the GPU.
+"""
+
+import ctypes
+import hashlib
+import os
+import subprocess
+from pathlib import Path
+
+SOURCE = r"""
+#include <stddef.h>
+typedef int (*malloc_managed_t)(void **, size_t, unsigned int);
+typedef int (*free_t)(void *);
+static malloc_managed_t malloc_managed;
+static free_t cuda_free;
+void meep_managed_set(void *m, void *f) { malloc_managed = (malloc_managed_t)m; cuda_free = (free_t)f; }
+/* cudaMemAttachGlobal: the memory may be used from any stream */
+void *meep_managed_alloc(size_t size, int device, void *stream) {
+    void *p = NULL;
+    if (malloc_managed(&p, size, 1) != 0) return NULL;
+    return p;
+}
+void meep_managed_free(void *p, size_t size, int device, void *stream) { cuda_free(p); }
+"""
+
+
+def _cache() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "meepsquared" / "managed"
+
+
+def _library() -> Path:
+    """The allocator's shared library, built once for its source."""
+    digest = hashlib.sha256(SOURCE.encode()).hexdigest()[:16]
+    folder = _cache()
+    library = folder / f"managed-{digest}.so"
+    if library.exists():
+        return library
+    folder.mkdir(parents=True, exist_ok=True)
+    source = folder / f"managed-{digest}.c"
+    source.write_text(SOURCE)
+    compiler = os.environ.get("CC", "cc")
+    partial = library.with_suffix(".so.partial")
+    built = subprocess.run([compiler, "-O2", "-shared", "-fPIC", str(source), "-o", str(partial)],
+                           capture_output=True, text=True)
+    if built.returncode != 0:
+        raise RuntimeError(f"swap needs a C compiler to build its allocator ({compiler}): {built.stderr.strip()}")
+    partial.rename(library)
+    return library
+
+
+def _cuda_runtime() -> str:
+    """The path of the CUDA runtime library this process has loaded, from /proc/self/maps."""
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            path = line.split()[-1]
+            if "libcudart.so" in os.path.basename(path):
+                return path
+    raise RuntimeError("swap: this process has not loaded the CUDA runtime (libcudart); PyTorch loads it with CUDA")
+
+
+def install() -> None:
+    """Make PyTorch allocate CUDA managed memory in this process; before its first allocation on the GPU."""
+    import torch
+
+    torch.cuda.init()
+    runtime = ctypes.CDLL(_cuda_runtime())
+    library = _library()
+    shim = ctypes.CDLL(str(library))
+    shim.meep_managed_set(ctypes.cast(runtime.cudaMallocManaged, ctypes.c_void_p),
+                          ctypes.cast(runtime.cudaFree, ctypes.c_void_p))
+    allocator = torch.cuda.memory.CUDAPluggableAllocator(str(library), "meep_managed_alloc", "meep_managed_free")
+    torch.cuda.memory.change_current_allocator(allocator)
