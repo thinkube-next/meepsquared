@@ -4,7 +4,7 @@
 _The versions, hardware and models Meep² is tested with._
 
 .TL;DR
-Python 3.12, PyTorch 2.11 with CUDA from your environment, and the exact versions below, which pip installs with Meep². An NVIDIA GPU of the Ampere generation or later; tested on NVIDIA GB10 and RTX 3090.
+Python 3.12, PyTorch 2.14 or 2.11 with CUDA from your environment, and the exact versions below, which pip installs with Meep². An NVIDIA GPU of the Ampere generation or later; tested on NVIDIA GB10 and RTX 3090.
 
 == Packages
 
@@ -13,14 +13,14 @@ Python 3.12, PyTorch 2.11 with CUDA from your environment, and the exact version
 | Package | Versions | Notes
 
 | PyTorch | 2.14 or 2.11, from the environment | Not installed by Meep², so a PyTorch built for your GPU is never replaced: `pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cu130`, as Meep²'s `Containerfile` does, or NVIDIA's container 26.03 (PyTorch 2.11).
-| Transformers | 5.20.2 |
-| TRL | 1.16.0 |
-| PEFT | 0.21.2 |
+| Transformers | 5.25.1 | Below 5.26, the limit of vLLM 0.35.0.
+| TRL | 1.20.0 |
+| PEFT | 0.22.0 |
 | datasets | 5.2.0 | 5.1 is the first that accepts huggingface_hub 2, which vLLM 0.35 needs.
-| accelerate | 1.15.0 |
-| Liger Kernel | 0.8.5 | Meep² sets the chunk size of Liger's fused loss through its ops module, and runs Liger's rotary embedding on its Triton kernel: the CuTe DSL kernel Liger picks where NVIDIA's CUTLASS DSL is installed failed on a GB10 at step 136 of a Llama 3.1 8B training. `LIGER_KERNEL_IMPL_ROPE` set before loading overrides that.
-| bitsandbytes | 0.50.2 | 4-bit models, 8-bit optimizers, fused LoRA.
-| flash-linear-attention, fla-core | 0.6.0 | Padding-free batches on Qwen3.5, Qwen3.6 and Qwen3-Next.
+| accelerate | 1.16.0 |
+| Liger Kernel | 0.8.7 | Meep² sets the chunk size of Liger's fused loss through its ops module, and runs Liger's rotary embedding on its Triton kernel: the CuTe DSL kernel Liger picks where NVIDIA's CUTLASS DSL is installed failed on a GB10 at step 136 of a Llama 3.1 8B training. `LIGER_KERNEL_IMPL_ROPE` set before loading overrides that.
+| bitsandbytes | 0.51.0 | 4-bit models, 8-bit optimizers, fused LoRA.
+| flash-linear-attention, fla-core | 0.6.2 | Padding-free batches on Qwen3.5, Qwen3.6 and Qwen3-Next.
 | FlashAttention | 2.7, optional | Not installed by pip; NVIDIA's container has it, Meep²'s `Containerfile` does not. Without it, padding-free batches run on PyTorch's memory-efficient kernel (`meepsquared_varlen`).
 | vLLM | 0.22 or later (TRL's floor) | Optional; GRPO generation in colocate mode. vLLM and PyTorch must be the same pair: on PyTorch 2.14, the wheel of `tk-vllm-wheels` built for it, whose FlashAttention runs on the DGX Spark (xref:grpo.adoc#_installing_vllm[Installing vLLM]).
 |===
