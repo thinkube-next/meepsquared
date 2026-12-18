@@ -76,11 +76,11 @@ def test_two_processes_make_the_updates_one_makes(tokenizer, tmp_path):
     two = torch.load(tmp_path / "trained.pt")
     assert set(two) == set(one)
     # The gradients are summed in another order, and Adam divides each by its own size: a weight whose gradient is
-    # near zero moves by a rounding's share of a step. A step moves a weight by up to the learning rate, 1e-2; a
-    # question's gradient left out would move the weights by that much.
+    # near zero moves by a rounding's share of a step (up to 2e-3 with PyTorch 2.14 on the CPU). A step moves a weight
+    # by up to the learning rate, 1e-2; a question's gradient left out would move the weights by that much.
     for name in one:
         largest = float((two[name] - one[name]).abs().max())
-        assert largest < 1e-3, f"{name}: differs by up to {largest:.3g}"
+        assert largest < 5e-3, f"{name}: differs by up to {largest:.3g}"
     plan = {d["name"]: d for d in json.loads((tmp_path / "plan.json").read_text())["decisions"]}
     assert plan["gpus"]["value"] == 2 and "shared out among them by their cost" in plan["gpus"]["text"]
     assert "each update priced at its slowest GPU's share" in plan["duration"]["reason"]

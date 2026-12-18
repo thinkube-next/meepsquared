@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling==1.27.0"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -15,21 +15,22 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-# The versions Meep² is tested with: those of NVIDIA's PyTorch container 26.03 on the DGX Spark, where the
-# benchmarks ran. torch 2.11 comes from the environment (the container, or PyTorch's wheel for CUDA 13.0),
-# so it is not a dependency. requests: TRL's GRPO trainer imports it. pyyaml: a training job written as YAML.
+# The versions Meep² is tested with. torch comes from the environment (PyTorch's wheel for CUDA 13.0, 2.14.0 in the
+# Containerfile), so it is not a dependency. transformers stays below 5.26: vLLM 0.35.0, which Thinkube's notebook
+# environments and the Containerfile's VLLM install beside Meep², accepts transformers >=5.16.1,<5.26.0.
+# requests: TRL's GRPO trainer imports it. pyyaml: a training job written as YAML.
 dependencies = [
-    "transformers==5.20.2",
-    "trl==1.16.0",
-    "peft==0.21.2",
+    "transformers==5.25.1",
+    "trl==1.20.0",
+    "peft==0.22.0",
     "datasets==5.2.0",
-    "accelerate==1.15.0",
-    "liger-kernel==0.8.5",
-    "bitsandbytes==0.50.2",
-    "flash-linear-attention==0.6.0",
-    "fla-core==0.6.0",
+    "accelerate==1.16.0",
+    "liger-kernel==0.8.7",
+    "bitsandbytes==0.51.0",
+    "flash-linear-attention==0.6.2",
+    "fla-core==0.6.2",
     "requests==2.34.2",
-    "pyyaml==6.0.3",
+    "pyyaml==6.0.5",
 ]
 
 [project.optional-dependencies]

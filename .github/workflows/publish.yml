@@ -14,13 +14,13 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: The tag and the package version are the same
         run: |
           version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, package version $version"; exit 1; }
-      - run: pip install build==1.3.0 && python -m build
-      - uses: pypa/gh-action-pypi-publish@v1.12.4
+      - run: pip install build==1.6.1 && python -m build
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
