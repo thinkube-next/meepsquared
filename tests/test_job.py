@@ -848,6 +848,10 @@ def test_the_plan_says_why_the_attention_and_the_batches(tiny_model, tokenizer, 
     monkeypatch.setattr(MeepLanguageModel, "from_pretrained", staticmethod(loaded))
     monkeypatch.setattr(models, "load_tokenizer", lambda name, **kwargs: tokenizer)
     fake_measurements(monkeypatch)
+    # org/model has no config to read: the fit is the one a machine without a CUDA GPU decides, on any machine
+    from meepsquared import _fit
+    monkeypatch.setattr(TrainingJob, "_fitting", lambda self: _fit.Fit("lora", 1024, True, None, None, "the test's",
+                                                                      "meepsquared's default"))
     plan = TrainingJob(model="org/model", data=TEXT, output=str(tmp_path / "out"), steps=2,
                        overrides=m2.Overrides(liger=False)).plan()
     attention = plan["attention"]
