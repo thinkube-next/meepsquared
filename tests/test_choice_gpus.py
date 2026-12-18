@@ -30,13 +30,16 @@ RECIPE = {"effective_batch": 4, "head_only": 3}
 
 @pytest.fixture(autouse=True)
 def on_the_cpu(monkeypatch):
+    """The launched processes inherit an environment without GPUs: they read CUDA's devices when they import
+    meepsquared, before their own code runs. This process has read them already, so it is told there are none."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
 
 def launched_on_the_cpu(rank: int, world: int, port: int) -> None:
-    """A launched process's environment: its rank in the launch, and no GPU."""
-    os.environ.update(CUDA_VISIBLE_DEVICES="", RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world),
-                      MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    """A launched process's environment: its rank in the launch."""
+    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world), MASTER_ADDR="127.0.0.1",
+                      MASTER_PORT=str(port))
 
 
 @pytest.fixture
