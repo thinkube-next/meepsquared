@@ -6,6 +6,9 @@ import os
 
 import pytest
 
+# Liger Kernel is installed on Linux only: it needs Triton, which has no macOS build
+pytest.importorskip("liger_kernel")
+
 
 @pytest.fixture
 def fresh(monkeypatch):

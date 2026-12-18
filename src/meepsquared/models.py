@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 import torch
 
-from meepsquared import (_banner, _checkpointing, _compile, _fp8, _fused, _linear_attention, _liger, _moe,
+from meepsquared import (_banner, _checkpointing, _compile, _fp8, _fused, _linear_attention, _liger, _moe, _mps,
                     _nf4_experts, _nvfp4, _save, _selective, _shared_vllm, _split, _unified_memory, _varlen)
 
 DEFAULT_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
@@ -101,6 +101,8 @@ def choose_attention(config) -> tuple[str, str]:
     kernel with packed sequences (see meepsquared._varlen); both train on packed
     batches. Without a CUDA GPU neither runs, and the attention is SDPA.
     """
+    if _mps.available():
+        return "sdpa", "Apple's GPU (MPS): FlashAttention and PyTorch's memory-efficient kernel are CUDA kernels"
     if not torch.cuda.is_available():
         return "sdpa", "no CUDA GPU: FlashAttention and PyTorch's memory-efficient kernel run on one"
     widest = max(head_widths(config).values(), default=0)
@@ -221,14 +223,19 @@ def pad_token_for(tokenizer) -> str:
 def _dtype(dtype: Optional[torch.dtype]) -> torch.dtype:
     if dtype is not None:
         return dtype
+    if _mps.available():
+        return torch.float16
     if not torch.cuda.is_available():
-        raise RuntimeError("meepsquared trains on a CUDA GPU, and torch sees none")
+        raise RuntimeError("meepsquared trains on a CUDA GPU or Apple's GPU (MPS), and torch sees neither")
     return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
 
 def _fused_wanted(model) -> tuple[bool, str]:
     """Whether fused_lora="auto" turns the kernels on, and why not when it does not."""
-    if next(model.parameters()).device.type != "cuda":
+    device = next(model.parameters()).device
+    if _mps.is_mps(device):
+        return False, f"the kernels are {_mps.TRITON_REASON}"
+    if device.type != "cuda":
         return False, "the kernels run on a CUDA GPU"
     if not _fused.available():
         return False, "the kernels need bitsandbytes and Triton, which meepsquared installs"
@@ -279,7 +286,7 @@ class MeepLanguageModel:
         load_in_fp8: bool = False,
         load_in_nvfp4: bool = False,
         attn_implementation: Optional[str] = None,
-        liger: bool = True,
+        liger: Optional[bool] = None,
         loss_chunk_budget: int = 32,
         device_map: Any = None,
         token: Optional[str] = None,
@@ -327,6 +334,7 @@ class MeepLanguageModel:
             share one dtype to be sharded.
         liger: Liger's kernels and fused loss, which TRL's SFTTrainer applies;
             a model type Liger has no patches for is refused unless liger=False.
+            None: on where Liger runs (a CUDA GPU), off on Apple's GPU (MPS).
         loss_chunk_budget: Liger's chunk_mem_const for the fused loss (see meepsquared._liger).
         device_map: "balanced" or "auto" spread the model's layers over the GPUs
             (see meepsquared._split); otherwise the whole model on the process's GPU: GPU
@@ -362,19 +370,24 @@ class MeepLanguageModel:
         from transformers import AutoConfig, AutoModelForCausalLM
 
         dtype = _dtype(dtype)
+        if liger is None:
+            liger = _liger.wanted()[0]
         hub = {"token": token, "trust_remote_code": trust_remote_code}
         quantization = None
         if load_in_4bit:
             quantization = four_bit_config(dtype, double_quant, quant_storage)
         # One process per GPU (torchrun, accelerate launch) puts the model on its own GPU
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        device_map = device_map if device_map is not None else {"": local_rank}
+        device_map = device_map if device_map is not None else {"": "mps" if _mps.available() else local_rank}
         on_one_gpu = isinstance(device_map, dict) and len({str(v) for v in device_map.values()}) == 1
         gpu = next(iter(device_map.values())) if on_one_gpu else None
         gpu_index = int(str(gpu).removeprefix("cuda:")) if on_one_gpu and str(gpu).removeprefix("cuda:").isdigit() else None
         shared = gpu_index is not None and _unified_memory.shares_system_memory(gpu_index)
         # Capped before the weights come: the first allocation to overflow must be this process's error
         allocator_cap = _unified_memory.cap_allocator(gpu_index) if shared else None
+        if _mps.available() and device_map == {"": "mps"}:
+            # Apple's GPU: capped at what macOS gives without swapping (meepsquared._mps)
+            allocator_cap = _mps.cap_allocator()
         loading = _unified_memory.shards_to_gpu(f"cuda:{gpu_index}") if shared else contextlib.nullcontext()
         if shared_vllm is not None:
             if load_in_nvfp4:

@@ -27,6 +27,7 @@ the memory free for the training (see margin). There the free memory is the
 system's MemAvailable, within the allocator's cap.
 """
 
+import contextlib
 import dataclasses
 import gc
 import heapq
@@ -47,6 +48,8 @@ MARGIN = 0.15
 # this: a step's own buffers do not shrink with it (a step of Qwen3.6-35B-A3B in BF16 took 2.5 GiB over its
 # measurement with 10 GiB free)
 MARGIN_MIN_SHARED = 4 * 2**30
+# On Apple's GPU (MPS), the least margin: the free memory counted there leaves macOS's own out already
+MARGIN_MIN_MPS = 1 * 2**30
 # The settings that measure: "auto", and Unsloth's name for its own checkpointing
 AUTO = ("auto", "unsloth")
 # The three ways a layer trains, as the measurements name them
@@ -99,7 +102,8 @@ class Shape:
     def inputs(self, device) -> dict:
         ids = torch.zeros((self.rows, self.length), dtype=torch.long, device=device)
         if self.lengths is None:
-            return {"input_ids": ids}
+            # A padded batch, with the attention mask TRL's collator gives it (and its loss counts tokens by)
+            return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
         pieces = [torch.arange(n, device=device) for n in self.lengths + ((self.padding,) if self.padding else ())]
         return {"input_ids": ids, "position_ids": torch.cat(pieces).unsqueeze(0)}
 
@@ -265,16 +269,37 @@ def longest_examples(lengths, micro: int, max_length: int, padding_free: bool,
                          pad_to_multiple_of)
 
 
+def synchronize(device) -> None:
+    if device.type == "mps":
+        torch.mps.synchronize()
+    elif device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def allocated(device) -> int:
+    """The bytes PyTorch's tensors hold on the device."""
+    if device.type == "mps":
+        return torch.mps.current_allocated_memory()
+    return torch.cuda.memory_allocated(device)
+
+
+def empty_cache() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+
+
 def _held(trunk, base, layout: Recompute, shape: Shape) -> int:
     """What one forward pass of the decoder allocates and keeps, with the layers laid out as `layout`."""
     device = next(base.parameters()).device
     set_checkpointed(base, layout)
     gc.collect()  # garbage freed during the forward would count against what it allocates
-    torch.cuda.synchronize(device)
-    before = torch.cuda.memory_allocated(device)
+    synchronize(device)
+    before = allocated(device)
     out = trunk(**shape.inputs(device))
-    torch.cuda.synchronize(device)
-    after = torch.cuda.memory_allocated(device)
+    synchronize(device)
+    after = allocated(device)
     del out
     return after - before
 
@@ -305,8 +330,52 @@ class _Measuring:
             if function is not None:
                 layer._gradient_checkpointing_func = function
         self.base.train(self.was_training)
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        empty_cache()
+
+
+def measure_head(model, shape: Shape, float_outputs: bool = False) -> int:
+    """What the output layer and the loss add at their peak, forward and backward, for a batch of `shape`, in bytes.
+
+    A fused loss (Liger's) never builds the logits. Without one, the output
+    layer builds them for every token, and the loss a float32 copy and their
+    gradients: with Qwen3's vocabulary of 151,936, 2.3 GiB of float16 logits
+    for 8 rows of 1,024 tokens before the copies. The decoder's measurement
+    (measure) leaves them out, so a training without a fused loss counts them
+    apart: the output layer and the model's own loss run on a batch of that
+    shape, forward and backward, and their peak over what was held before is
+    the figure. float_outputs: the training runs in mixed precision, where
+    Accelerate turns the model's outputs to float32 (convert_outputs_to_fp32),
+    so a float32 copy of the logits is held beside them.
+    """
+    from meepsquared import _mps
+
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    head = base.get_output_embeddings()
+    device = head.weight.device
+    if device.type not in ("cuda", "mps"):
+        return 0
+    config = base.config.get_text_config() if hasattr(base.config, "get_text_config") else base.config
+    hidden = torch.zeros(shape.rows, shape.length, head.in_features, dtype=head.weight.dtype, device=device,
+                         requires_grad=True)
+    labels = torch.zeros(shape.rows, shape.length, dtype=torch.long, device=device)
+    gc.collect()
+    synchronize(device)
+    before = allocated(device)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    with (_mps.Peak() if device.type == "mps" else contextlib.nullcontext()) as sampled:
+        logits = kept = head(hidden)
+        if float_outputs:
+            # Both held, as the model's output and Accelerate's float32 copy of it
+            logits = kept.float()
+        loss = base.loss_function(logits=logits, labels=labels, vocab_size=config.vocab_size)
+        loss.backward()
+        synchronize(device)
+    peak = (sampled.bytes if device.type == "mps" else torch.cuda.max_memory_allocated(device) if device.type == "cuda"
+            else allocated(device))
+    del logits, kept, loss, hidden, labels
+    empty_cache()
+    return max(0, peak - before)
 
 
 def layer_activation_bytes(model, batch: int, length: int) -> int:
@@ -383,12 +452,10 @@ def time_layer(model, shape: Shape, settings: tuple, repeats: int = 3) -> dict:
             args[0].grad = None
 
         def timed() -> float:
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
+            synchronize(device)
             start = time.perf_counter()
             run()
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
+            synchronize(device)
             return time.perf_counter() - start
 
         functions = {WHOLE: _selective.whole_checkpoint_function(),
@@ -417,6 +484,9 @@ def margin(device, free: int, total: int) -> int:
     """
     from meepsquared import _unified_memory
 
+    if device.type == "mps":
+        # Apple's GPU: `free` is already what macOS gives without swapping (meepsquared._mps)
+        return max(int(MARGIN * free), MARGIN_MIN_MPS)
     if device.type == "cuda" and _unified_memory.shares_system_memory(device.index or 0):
         return max(int(MARGIN * free), MARGIN_MIN_SHARED)
     return int(MARGIN * total)
@@ -534,8 +604,10 @@ def free_memory(device) -> tuple[int, int]:
     before they were made FP8; that is added, since this process allocates
     from it first.
     """
-    from meepsquared import _unified_memory
+    from meepsquared import _mps, _unified_memory
 
+    if device.type == "mps":
+        return _mps.free_memory()
     if _unified_memory.shares_system_memory(device.index or 0):
         with open("/proc/meminfo") as f:
             free, total = meminfo_bytes(f.read())
@@ -561,6 +633,12 @@ def allocator_cap_bytes(device) -> Optional[int]:
 def peak_budget(device, margin: int) -> Optional[int]:
     """The most this process may hold at the peak of a step: the allocator's cap where set, else the GPU's memory,
     less `margin` (see margin). None off the GPU, where nothing measures the peak."""
+    if device.type == "mps":
+        # What this process holds now and what it may still take (meepsquared._mps), less the margin
+        from meepsquared import _mps
+
+        free, _ = _mps.free_memory()
+        return _mps.allocated() + free - margin
     if device.type != "cuda":
         return None
     total = torch.cuda.get_device_properties(device).total_memory

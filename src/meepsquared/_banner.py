@@ -13,7 +13,9 @@ def _gpu() -> str:
     import torch
 
     if not torch.cuda.is_available():
-        return "none"
+        from meepsquared import _mps
+
+        return _mps.device_name() if _mps.available() else "none"
     major, minor = torch.cuda.get_device_capability(0)
     return f"{torch.cuda.get_device_name(0)} (sm_{major}{minor})"
 
