@@ -51,7 +51,8 @@ PLAN_FILE = "meepsquared-plan.json"
 SAME_ON_RESUME = ("tokens_per_update", "effective_batch", "micro_batch", "accumulation", "order", "length",
                   "max_length", "padding_free", "answers_only", "evaluation", "data_checks", "source_weights",
                   "rank", "alpha", "dropout", "targets", "experts", "optimizer", "learning_rate", "schedule",
-                  "warmup_steps", "max_grad_norm", "weight_decay", "data")
+                  "warmup_steps", "max_grad_norm", "weight_decay", "data", "choice_head", "set_layers", "none_output", "candidates_per_pass",
+                  "head_learning_rate", "head_only", "start_from")
 # The warm-up steps time_steps runs before it times any
 TIMING_WARMUP = 1
 # The memory a job asks for, over the training's measured peak
@@ -71,13 +72,18 @@ def write_json(path: Path, data: dict) -> None:
 
 
 class Status:
-    """The status file of a training: its state, its step, its last loss, its speed and its last checkpoint."""
+    """The status file of a training: its state, its step, its last loss, its speed and its last checkpoint.
+    milestone_running, while a milestone answers its rows: {"step", "answered", "rows", "groups", "started_at"},
+    groups {group: {"right", "of"}}: of the rows answered so far, how many by group and how many of those right (a
+    choice milestone's rows without a group count as "all"); null else. memory, after each step (memory_now):
+    {"gpu_reserved_bytes", "available_bytes", "swap_used_bytes"}."""
 
     def __init__(self, path):
         self.path = Path(path)
         self.fields = {"state": "planning", "step": 0, "total_steps": 0, "loss": None, "seconds_per_step": None,
                        "eta_seconds": None, "checkpoint": None, "plan": None, "error": None, "eval_loss": None,
-                       "eval_step": None, "milestones": None, "milestone_seconds": None, "next_milestone": None}
+                       "eval_step": None, "milestones": None, "milestone_seconds": None, "next_milestone": None,
+                       "milestone_running": None, "memory": None}
 
     def update(self, **fields) -> None:
         unknown = set(fields) - set(self.fields)
@@ -148,6 +154,33 @@ class Stop(TrainerCallback):
                 self.status.update(state="stopping", step=state.global_step)
 
 
+def meminfo(text: str) -> dict:
+    """The fields of /proc/meminfo's text, in bytes."""
+    fields = {}
+    for line in text.splitlines():
+        name, _, rest = line.partition(":")
+        parts = rest.split()
+        if parts:
+            fields[name] = int(parts[0]) * (1024 if parts[1:] == ["kB"] else 1)
+    return fields
+
+
+def memory_now() -> dict:
+    """The memory a training is in, after a step: what PyTorch's allocator holds on the GPU, what the system has
+    available without swapping, and the swap in use; None where not read (no CUDA GPU, no /proc/meminfo)."""
+    import torch
+
+    gpu = torch.cuda.memory_reserved() if torch.cuda.is_available() else None
+    available = swap = None
+    if os.path.exists("/proc/meminfo"):
+        with open("/proc/meminfo") as f:
+            fields = meminfo(f.read())
+        available = fields.get("MemAvailable")
+        if "SwapTotal" in fields and "SwapFree" in fields:
+            swap = fields["SwapTotal"] - fields["SwapFree"]
+    return {"gpu_reserved_bytes": gpu, "available_bytes": available, "swap_used_bytes": swap}
+
+
 class Report(TrainerCallback):
     """Writes the status after each optimizer step, each log and each checkpoint, on the main process.
 
@@ -179,7 +212,7 @@ class Report(TrainerCallback):
             seconds = (self.ends[-1] - self.ends[0] - self.evaluating) / (len(self.ends) - 1)
             eta = seconds * (state.max_steps - state.global_step)
         self.status.update(step=state.global_step, total_steps=state.max_steps, seconds_per_step=seconds,
-                           eta_seconds=eta)
+                           eta_seconds=eta, memory=memory_now())
 
     def _append(self, line: dict) -> None:
         if self.losses is not None:
@@ -319,13 +352,22 @@ def peak_resident_bytes() -> int:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
 
 
-def time_steps(trainer, shape, accumulation: int, steps: int, eval_shape=None) -> Timing:
+def language_model_inputs(shape, device) -> dict:
+    """A batch of `shape` as a language model trains on it: its tokens, and the same tokens as the labels."""
+    inputs = shape.inputs(device)
+    inputs["labels"] = inputs["input_ids"]
+    return inputs
+
+
+def time_steps(trainer, shape, accumulation: int, steps: int, eval_shape=None,
+               inputs_of=language_model_inputs) -> Timing:
     """Time and measure `steps` optimizer steps after TIMING_WARMUP, and an evaluation pass (see Timing).
 
     A step is `accumulation` forward and backward passes of a batch of `shape`
     (an meepsquared._checkpointing.Shape), its loss computed by the trainer's
     compute_loss as the training computes it, the gradient clipped, and an
-    optimizer step; its time is the median of `steps`. With `eval_shape`, the
+    optimizer step; its time is the median of `steps`. inputs_of(shape, device)
+    makes the batch of a shape as the model takes it. With `eval_shape`, the
     loss of that batch in evaluation mode without gradients, as an evaluation
     computes it, is timed the same way. The GPU's peak is reset before the
     first step.
@@ -353,11 +395,8 @@ def time_steps(trainer, shape, accumulation: int, steps: int, eval_shape=None) -
     was_training = model.training
     optimizer_cls, optimizer_kwargs = Trainer.get_optimizer_cls_and_kwargs(args, model)
     optimizer = optimizer_cls(trained, **optimizer_kwargs)
-    inputs = shape.inputs(device)
-    inputs["labels"] = inputs["input_ids"]
-    eval_inputs = eval_shape.inputs(device) if eval_shape is not None else None
-    if eval_inputs is not None:
-        eval_inputs["labels"] = eval_inputs["input_ids"]
+    inputs = inputs_of(shape, device)
+    eval_inputs = inputs_of(eval_shape, device) if eval_shape is not None else None
     # The loss is the trainer's own (compute_loss), as the training computes it: TRL's fused LM head or Liger's
     # fused loss never build the full logits. compute_loss also adds to the trainer's logged metrics and token
     # count, which are put back after.
@@ -459,6 +498,19 @@ def memory_request(timing: Timing) -> tuple:
         how = "the host's peak; the GPU has memory of its own"
     request = math.ceil(peak * (1 + MEMORY_MARGIN) / 2**30) * 2**30
     return request, f"{how}, {MEMORY_MARGIN:.0%} over it, rounded up to a whole GiB"
+
+
+def time_line(seconds_per_step: float, estimated: float, steps: int, evaluations: int = 0, eval_seconds: float = 0.0,
+              milestones: int = 0, milestone_seconds: float = 0.0, evaluations_counted: bool = True) -> str:
+    """The plan's time: per step, in all, and the share of the evaluations and of the milestones."""
+    text = f"about {seconds_per_step:.3g} s per step, {duration_text(estimated)} for {steps} steps"
+    if evaluations:
+        text += f" with {evaluations} evaluations ({duration_text(eval_seconds)} of it)"
+    if milestone_seconds:
+        text += f" and {milestones} milestones ({duration_text(milestone_seconds)} of it)"
+    if not evaluations_counted:
+        text += "; the evaluations not counted"
+    return text
 
 
 def duration_text(seconds: float) -> str:

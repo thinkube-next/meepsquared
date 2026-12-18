@@ -63,7 +63,7 @@ def test_the_job_is_data_and_back(tmp_path):
                       recipe=m2.Recipe(rank=32, learning_rate=2e-4, schedule="cosine", tokens_per_update="auto"),
                       overrides=m2.Overrides(checkpointed_layers=8, compile_layers=False))
     data = job.to_dict()
-    assert data == {"model": "org/model", "data": "org/data", "task": "sft", "method": "lora", "steps": 10,
+    assert data == {"model": "org/model", "data": "org/data", "task": "sft", "steps": 10,
                     "split": "train", "recipe": {"rank": 32, "learning_rate": 2e-4, "schedule": "cosine",
                                                  "tokens_per_update": "auto"},
                     "overrides": {"compile_layers": False, "checkpointed_layers": 8}}
@@ -292,7 +292,7 @@ def test_plan_decides_without_training(tiny_model, tokenizer, tmp_path, monkeypa
     assert "checkpoint" in text and "0 of 2 layers" in text
     assert "  selective    0 of 2 layers (recompute their cheap operations only" in text
     data = plan.to_dict()
-    assert json.loads(json.dumps(data))["decisions"][0]["name"] == "loading"
+    assert [d["name"] for d in json.loads(json.dumps(data))["decisions"][:2]] == ["method", "loading"]
     trainer = job.trainer()
     assert trainer.state.global_step == 0
     assert trainer.args.per_device_train_batch_size == 4 and trainer.args.gradient_accumulation_steps == 2

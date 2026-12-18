@@ -11,7 +11,7 @@
     result.save("out")    # the adapter; merged=True for a 16-bit model
 
 A job names the model, the data, the task ("sft" or "grpo") and the method
-("lora", "qlora" or "fp8"). Everything else is decided when the job is
+("lora", "qlora", "fp8" or "nvfp4"). Everything else is decided when the job is
 planned: the model is loaded with MeepLanguageModel.from_pretrained, LoRA is
 added with get_peft_model, the memory is measured on the real batch shape, and
 TRL's trainer is built as train() runs it. A Recipe sets the training choices
@@ -34,10 +34,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-TASKS = ("sft", "grpo")
-METHODS = ("lora", "qlora", "fp8")
-METHOD_NAMES = {"lora": "LoRA", "qlora": "QLoRA", "fp8": "LoRA on FP8 weights"}
-SCHEDULES = ("constant", "cosine")
+TASKS = ("sft", "grpo", "tagging", "choice")
+METHODS = ("lora", "qlora", "fp8", "nvfp4", "bottleneck")
+METHOD_NAMES = {"lora": "LoRA", "qlora": "QLoRA", "fp8": "LoRA on FP8 weights", "nvfp4": "LoRA on NVFP4 weights",
+                "bottleneck": "bottleneck adapters"}
+# The methods of a tagging job (see meepsquared._tagging_job)
+TAGGING_METHODS = ("lora", "bottleneck")
+SCHEDULES = ("constant", "cosine", "linear", "ramped_linear")
+# The methods of a choice job (see meepsquared._choice_job)
+CHOICE_METHODS = ("lora", "qlora", "fp8", "nvfp4")
+# The Recipe fields of a choice job alone
+CHOICE_RECIPE = ("choice_head", "head_learning_rate", "candidates_per_pass", "head_only", "set_layers",
+                 "none_output", "train_group_column")
+# The Recipe fields a choice job refuses
+NOT_CHOICE_RECIPE = ("tokens_per_update", "optimizer", "max_length", "experts")
+# The Recipe fields of a tagging job alone
+TAGGING_RECIPE = ("labels", "words", "bottleneck", "head_dropout", "keep", "average_last", "decode")
+# The Recipe fields a tagging job refuses
+NOT_TAGGING_RECIPE = ("effective_batch", "experts", "answers_only", "max_cut_share", "source_weights")
 # The file types a local data file can have, and the datasets builder that reads each
 DATA_SUFFIXES = {".jsonl": "json", ".json": "json", ".parquet": "parquet"}
 
@@ -252,6 +266,31 @@ class Recipe:
     max_completion_length (tokens per completion), temperature, top_p and
     top_k (the sampling), chat_template_kwargs (arguments of the chat
     template, such as {"enable_thinking": False}).
+    Tagging only (see meepsquared._tagging): labels, the tasks to learn, the
+    data's columns of labels and "parse" for the parser (every one the data
+    has); words, how a CoNLL-U file is read, "syntactic" (UD's words) or
+    "surface" (a multi-word token as one); bottleneck, the width of the
+    bottleneck adapters (256); head_dropout, the dropout on the words'
+    vectors and in the parser (0.2); keep, the weights the training ends
+    with, "best" (the epoch of the best evaluation score, with evaluation
+    data), "last" or "averaged" (the mean of the last average_last
+    epochs'); decode, the parser's heads as a tree with one root, "mst", or
+    each word's best head, "argmax". schedule also takes "linear", a tagger's
+    default (decay to 0 after the warm-up).
+    Choice only (see meepsquared._choice): choice_head, the head that scores
+    the candidates, "set" (the set head, with an attention over the candidates)
+    or "scalar"; head_learning_rate, the head's rate (1e-3);
+    candidates_per_pass, the candidates read together after the shared text
+    (4); head_only, the first questions of the data that train the head alone,
+    the adapter frozen (500); set_layers, the set head's attention layers
+    over the candidates, each over the previous one's output (1); none_output,
+    a separate output of the probability that no candidate applies, before
+    the choice among the others: each row then names its none candidate by
+    its index, 'none' (False); train_group_column, a field of the training
+    rows that groups them: every row must have it, a text, and each logging
+    step logs loss/<group>, the mean loss of that group's questions since the
+    last log, beside the loss (none). schedule also takes "ramped_linear", a
+    choice job's only schedule (a linear warm-up times a linear decay to 0).
     """
 
     rank: Optional[int] = None
@@ -277,8 +316,56 @@ class Recipe:
     chat_template_kwargs: Optional[dict] = None
     max_cut_share: Optional[float] = None
     source_weights: Optional[dict] = None
+    labels: Optional[list] = None
+    words: Optional[str] = None
+    bottleneck: Optional[int] = None
+    head_dropout: Optional[float] = None
+    keep: Optional[str] = None
+    average_last: Optional[int] = None
+    decode: Optional[str] = None
+    choice_head: Optional[str] = None
+    head_learning_rate: Optional[float] = None
+    candidates_per_pass: Optional[int] = None
+    head_only: Optional[int] = None
+    set_layers: Optional[int] = None
+    none_output: Optional[bool] = None
+    train_group_column: Optional[str] = None
 
     def __post_init__(self):
+        from meepsquared import _choice, _tagging, _tagging_job
+
+        if self.choice_head is not None and self.choice_head not in _choice.HEADS:
+            raise ValueError(f"choice_head must be one of {_choice.HEADS}, not {self.choice_head!r}")
+        _check_positive("head_learning_rate", self.head_learning_rate, (int, float))
+        _check_positive("candidates_per_pass", self.candidates_per_pass)
+        _check_positive("set_layers", self.set_layers)
+        if self.none_output is not None and not isinstance(self.none_output, bool):
+            raise ValueError(f"none_output must be True or False, not {self.none_output!r}")
+        if self.train_group_column is not None and (not isinstance(self.train_group_column, str)
+                                                    or not self.train_group_column):
+            raise ValueError(f"train_group_column must name a field of the training rows, not "
+                             f"{self.train_group_column!r}")
+        if self.set_layers is not None and self.choice_head == "scalar":
+            raise ValueError("set_layers are the set head's; the scalar head has none")
+        if self.head_only is not None and (isinstance(self.head_only, bool) or not isinstance(self.head_only, int)
+                                           or self.head_only < 0):
+            raise ValueError(f"head_only must be a whole number of questions, not {self.head_only!r}")
+
+        _check_positive("bottleneck", self.bottleneck)
+        _check_positive("average_last", self.average_last)
+        if self.labels is not None and (not isinstance(self.labels, list) or not self.labels
+                                        or not all(isinstance(name, str) for name in self.labels)):
+            raise ValueError(f"labels must be a non-empty list of column names, or 'parse', not {self.labels!r}")
+        if self.words is not None and self.words not in _tagging.WORDS:
+            raise ValueError(f"words must be one of {_tagging.WORDS}, not {self.words!r}")
+        if self.keep is not None and self.keep not in _tagging_job.KEEPS:
+            raise ValueError(f"keep must be one of {_tagging_job.KEEPS}, not {self.keep!r}")
+        if self.decode is not None and self.decode not in _tagging.DECODES:
+            raise ValueError(f"decode must be one of {_tagging.DECODES}, not {self.decode!r}")
+        if self.head_dropout is not None and (isinstance(self.head_dropout, bool)
+                                              or not isinstance(self.head_dropout, (int, float))
+                                              or not 0 <= self.head_dropout < 1):
+            raise ValueError(f"head_dropout must be at least 0 and below 1, not {self.head_dropout!r}")
         for name in ("rank", "alpha", "effective_batch", "max_length", "generations", "max_completion_length"):
             _check_positive(name, getattr(self, name))
         if self.tokens_per_update != AUTO and (isinstance(self.tokens_per_update, bool) or not (
@@ -366,10 +453,18 @@ class Overrides:
     conversations as fit.
     vllm: GRPO only, the completions generated by vLLM inside the training
     process (TRL's colocate mode) instead of Transformers' generate (off).
+    pass_tokens: a choice job's, the padded tokens one forward pass reads at
+    most: a GPU's questions of an update are read together as fit, and a
+    longer question alone (see meepsquared._choice); the losses do not depend
+    on it.
     milestone_engine: "vllm" answers the milestones' evaluation with vLLM
     inside the training process, holding the routed expert stacks once for
     the trainer and for vLLM (see meepsquared._shared_vllm); None, the
     default, with Transformers' generate. qwen3_5_moe models, LoRA or FP8.
+    swap: the person's choice to train an SFT or GRPO job that does not fit
+    the memory it has, swapping, which may be many times slower (see
+    meepsquared._fit); refused on a GPU that shares the system's memory,
+    whose allocations are pinned.
     """
 
     attention: Optional[str] = None
@@ -380,17 +475,20 @@ class Overrides:
     checkpointed_layers: Optional[int] = None
     selective_layers: Optional[int] = None
     micro_batch: Optional[int] = None
+    pass_tokens: Optional[int] = None
     vllm: Optional[bool] = None
     milestone_engine: Optional[str] = None
+    swap: Optional[bool] = None
 
     def __post_init__(self):
         if self.milestone_engine not in (None, "vllm"):
             raise ValueError(f"milestone_engine is 'vllm' or not given, not {self.milestone_engine!r}")
-        for name in ("liger", "padding_free", "fused_lora", "compile_layers", "vllm"):
+        for name in ("liger", "padding_free", "fused_lora", "compile_layers", "vllm", "swap"):
             value = getattr(self, name)
             if value is not None and not isinstance(value, bool):
                 raise ValueError(f"{name} must be true or false, not {value!r}")
         _check_positive("micro_batch", self.micro_batch)
+        _check_positive("pass_tokens", self.pass_tokens)
         for name in ("checkpointed_layers", "selective_layers"):
             value = getattr(self, name)
             if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
@@ -439,6 +537,23 @@ def _decide(name: str, label: str, given, auto, describe: Callable[[Any], str], 
     return Decision(name, label, given, describe(given), user_reason, "user", auto, auto_text)
 
 
+class MeasureAgain(ValueError):
+    """An earlier plan's measurements do not hold for this job; the message says what changed. Plan the job without
+    reuse, which measures."""
+
+
+# The format of the measurements an SFT plan keeps; raised when what they hold changes
+SFT_MEASUREMENTS = 1
+
+
+def _reused_decision(found: dict, reused_from: str, what: str, why: str) -> "Decision":
+    """The plan's line "measurements" for measurements taken from an earlier plan: where they were measured (the
+    plan that measured them, when they came through others) and what was reused."""
+    where = found.get("from") or reused_from or "an earlier plan"
+    return Decision("measurements", "measurements", {"from": where},
+                    f"reused from {where}, measured on {found['device']}: {what}; nothing measured or loaded", why)
+
+
 @dataclass
 class Plan:
     """What a job will do on this machine, and why: str() is the readable plan, to_dict() the same as data."""
@@ -454,6 +569,12 @@ class Plan:
     peak_gpu_bytes: Optional[int] = None
     peak_host_bytes: Optional[int] = None
     memory_request_bytes: Optional[int] = None
+    # What the plan measured, with what each measurement depends on, for a later plan of a changed job to reuse
+    # (TrainingJob.plan(reuse=...)); None for a plan that keeps none
+    measurements: Optional[dict] = None
+    # False for a job that does not fit the memory it has (meepsquared._fit), with the bytes it needs
+    fits: bool = True
+    needed_bytes: Optional[int] = None
 
     def __getitem__(self, name: str) -> Decision:
         for decision in self.decisions:
@@ -473,7 +594,14 @@ class Plan:
                 "free_bytes": self.free_bytes, "decisions": [d.to_dict() for d in self.decisions],
                 "seconds_per_step": self.seconds_per_step, "estimated_seconds": self.estimated_seconds,
                 "peak_gpu_bytes": self.peak_gpu_bytes, "peak_host_bytes": self.peak_host_bytes,
-                "memory_request_bytes": self.memory_request_bytes}
+                "memory_request_bytes": self.memory_request_bytes, "measurements": self.measurements,
+                "fits": self.fits, "needed_bytes": self.needed_bytes}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Plan":
+        """A plan as to_dict() wrote it."""
+        fields = {k: v for k, v in data.items() if k != "decisions"}
+        return cls(decisions=[Decision(**d) for d in data["decisions"]], **fields)
 
 
 @dataclass
@@ -505,14 +633,47 @@ class Result:
 
     def save(self, path, merged: bool = False) -> None:
         """The adapter alone, or with merged=True the base model with the adapter merged into 16-bit weights."""
-        from meepsquared import _save
+        from meepsquared import _choice, _save, _tagging
 
+        choice = getattr(self._model, "_meepsquared", {}).get("choice")
+        if choice is not None:
+            if merged:
+                raise ValueError("a chooser is saved as its adapter and head on the base model; merged=True is for a "
+                                 "language model alone")
+            # In a launch of several processes, each holds the same adapter and head, and the first one writes
+            from meepsquared import _sessions
+
+            if _sessions.main_process():
+                _choice.save(self._model, path, choice, tokenizer=self._tokenizer)
+            return
+        tagger = getattr(self._model, "_meepsquared", {}).get("tagger")
+        if tagger is not None:
+            if merged:
+                raise ValueError("a tagger is saved as its adapter and heads on the pretrained encoder; merged=True "
+                                 "is for a language model")
+            _tagging.save(self._model, path, tagger)
+            if self._tokenizer is not None:
+                self._tokenizer.save_pretrained(path)
+            return
         _save.save(self._model, path, tokenizer=self._tokenizer, save_method="merged_16bit" if merged else "lora")
 
     def to_dict(self) -> dict:
         return {"steps": self.steps, "seconds": self.seconds, "final_loss": self.final_loss,
                 "peak_memory_bytes": self.peak_memory_bytes, "output": self.output, "paused": self.paused,
                 "checkpoint": self.checkpoint, "evaluations": self.evaluations, "milestones": self.milestones}
+
+
+def _files(data) -> bool:
+    """Whether data is a dataset id, a file, or a list of files: what a job written as data can hold."""
+    if isinstance(data, (str, os.PathLike)):
+        return True
+    return isinstance(data, (list, tuple)) and bool(data) and all(isinstance(d, (str, os.PathLike)) for d in data)
+
+
+def _as_data(data):
+    if data is None:
+        return None
+    return [str(d) for d in data] if isinstance(data, (list, tuple)) else str(data)
 
 
 def load_yaml(text: str):
@@ -603,7 +764,10 @@ class TrainingJob:
     data: a Hugging Face dataset id, a local .jsonl, .json or .parquet file,
         or a datasets.Dataset, holding conversations ("messages"), prompt and
         completion pairs, or plain text ("text"); for GRPO, prompts.
-    task: "sft" or "grpo". method: "lora", "qlora" (4-bit weights) or "fp8".
+    task: "sft" or "grpo". method: "lora", "qlora" (4-bit weights), "fp8" or "nvfp4" (Blackwell's FP4).
+        None (in YAML also "auto") is auto mode's: for SFT and GRPO, LoRA where
+        it fits the memory, else QLoRA (see meepsquared._fit); "lora" for the
+        other tasks.
     steps or epochs: how long; one epoch when neither is given.
     rewards: GRPO's reward functions, as TRL takes them, or their names as
         'module:function' or 'file.py:function'.
@@ -632,19 +796,42 @@ class TrainingJob:
         optionally "group" and "source"}; milestone_scorer scores the answers
         of each group, a function (hypotheses, references) -> {metric: number}
         or its name as 'module:function' or 'file.py:function'. SFT only, on
-        one process. See meepsquared._milestones.
-    preprocessed: SFT only: the folder of the data preprocessed by
+        one process. milestone_growth (above 1): the milestones at growing
+        distances, the first distance `milestones` of the planned steps and
+        each next distance milestone_growth times the one before (and the
+        last step), so that they come often at the start of a training and
+        seldom later; without it, at equal distances. See
+        meepsquared._milestones.
+    preprocessed: SFT and choice: the folder of the data preprocessed by
         job.preprocess(cache_dir) (meepsquared._preprocess), read memory-mapped
         after the check that it was made from this job's inputs. Without it,
         the plan preprocesses the data first, into <output>/preprocessed; a
         launch of several processes (torchrun) needs it.
+    start_from: choice only, a state to go on from in a new training: a
+        checkpoint folder of another choice training on the same data
+        (<its output>/checkpoint-<N>), or a .pt file of a training's state
+        made outside meepsquared (see meepsquared._choice.read_start); a
+        resumed session goes on from its checkpoint, and start_from only says
+        where the training began.
+    milestone_weights: choice only, the method whose weights answer the
+        milestones' rows ("lora", "qlora", "fp8" or "nvfp4"), when it is not
+        the training's: a second copy of the base is loaded so, and at each
+        milestone the adapter and the head are copied into it and answer.
+        "qlora" counts the answers of the NF4 base a 24 GB GPU serves while
+        the training runs in another format. Needs milestone_eval.
+    gpus: choice only, the GPUs the training runs on, each holding its own
+        copy of the model, in a launch of that many processes (torchrun
+        --nproc_per_node); each update's questions are shared out among them
+        and their gradients summed before the optimizer step, so the update
+        is the one a single GPU makes. effective_batch must be a multiple of
+        it. One GPU when not given.
     recipe, overrides: see Recipe and Overrides.
     """
 
     model: Any
     data: Any = None
     task: str = "sft"
-    method: str = "lora"
+    method: Optional[str] = None
     steps: Optional[int] = None
     epochs: Optional[float] = None
     rewards: Optional[list] = None
@@ -657,15 +844,21 @@ class TrainingJob:
     eval_every: Optional[int] = None
     timed_steps: Optional[int] = None
     milestones: Optional[float] = None
+    milestone_growth: Optional[float] = None
     milestone_eval: Any = None
     milestone_scorer: Any = None
     tokenizer: Any = None
     preprocessed: Any = None
+    start_from: Any = None
+    milestone_weights: Optional[str] = None
+    gpus: Optional[int] = None
     recipe: Recipe = field(default_factory=Recipe)
     overrides: Overrides = field(default_factory=Overrides)
     _prepared: Optional[_Prepared] = field(default=None, init=False, repr=False, compare=False)
     # A resumed training's first session's plan (meepsquared._sessions.first_plan), whose batches and layout it keeps
     _first: Optional[dict] = field(default=None, init=False, repr=False, compare=False)
+    # What is loaded, and whether it fits (meepsquared._fit), decided once
+    _fit: Any = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if self.model is None or (isinstance(self.model, str) and not self.model):
@@ -676,8 +869,40 @@ class TrainingJob:
             raise TypeError(f"overrides must be an meepsquared Overrides, not {type(self.overrides).__name__}")
         if self.task not in TASKS:
             raise ValueError(f"task must be one of {TASKS}, not {self.task!r}")
-        if self.method not in METHODS:
-            raise ValueError(f"method must be one of {METHODS}, not {self.method!r}")
+        if self.method == "auto":
+            self.method = None
+        if self.method is None and self.task in ("tagging", "choice"):
+            self.method = "lora"
+        if self.method is not None and self.method not in METHODS:
+            raise ValueError(f"method must be one of {METHODS} or 'auto', not {self.method!r}")
+        if self.task != "choice":
+            for name in CHOICE_RECIPE:
+                if getattr(self.recipe, name) is not None:
+                    raise ValueError(f"recipe.{name} is a choice setting")
+            if self.overrides.pass_tokens is not None:
+                raise ValueError("overrides.pass_tokens is a choice setting")
+            if self.recipe.schedule == "ramped_linear":
+                raise ValueError("schedule 'ramped_linear' is a choice job's")
+            if self.start_from is not None:
+                raise ValueError("start_from is a choice setting")
+            if self.milestone_weights is not None:
+                raise ValueError("milestone_weights is a choice setting")
+            if self.gpus is not None:
+                raise ValueError("gpus is a choice setting; an SFT job runs on the GPUs of its launch (torchrun)")
+        if self.task == "choice":
+            self._check_choice()
+        if self.task == "tagging":
+            self._check_tagging()
+        else:
+            if self.method == "bottleneck":
+                raise ValueError("method 'bottleneck' trains a tagger (task 'tagging'); a language model trains LoRA")
+            for name in TAGGING_RECIPE:
+                if getattr(self.recipe, name) is not None:
+                    raise ValueError(f"recipe.{name} is a tagging setting")
+            if self.recipe.schedule == "linear":
+                raise ValueError("schedule 'linear' is a tagger's; a language model's is 'constant' or 'cosine'")
+            if self.task == "choice" and self.recipe.schedule not in (None, "ramped_linear"):
+                raise ValueError(f"schedule {self.recipe.schedule!r}: a choice job's schedule is 'ramped_linear'")
         if self.steps is not None and self.epochs is not None:
             raise ValueError("give steps or epochs, not both")
         _check_positive("steps", self.steps)
@@ -697,11 +922,13 @@ class TrainingJob:
         _check_positive("eval_every", self.eval_every)
         if self.eval_every is not None and self.eval_data is None and self.eval_share is None:
             raise ValueError("eval_every: no evaluation data; give eval_data or eval_share")
-        if self.task != "sft" and (self.eval_data is not None or self.eval_share is not None):
-            raise ValueError("eval_data and eval_share are SFT settings: GRPO's reward is its measure")
-        if self.task != "sft" and self.preprocessed is not None:
-            raise ValueError("preprocessed is an SFT setting: GRPO's prompts are not tokenized ahead")
-        if self.task != "sft" and self.timed_steps:
+        if self.task == "grpo" and (self.eval_data is not None or self.eval_share is not None):
+            raise ValueError("eval_data and eval_share are SFT settings and tagging settings: GRPO's reward is its "
+                             "measure")
+        if self.task not in ("sft", "choice") and self.preprocessed is not None:
+            raise ValueError("preprocessed is an SFT setting, and a choice setting: GRPO's prompts are not tokenized "
+                             "ahead")
+        if self.task == "grpo" and self.timed_steps:
             raise ValueError("timed_steps: the plan times SFT's steps; GRPO's steps generate their completions")
         if self.task == "grpo" and not self.rewards:
             raise ValueError("rewards: required for GRPO, a list of reward functions")
@@ -721,7 +948,7 @@ class TrainingJob:
             raise ValueError("recipe.max_cut_share and recipe.source_weights are SFT settings")
         if self.task != "sft" and self.recipe.answers_only is not None:
             raise ValueError("recipe.answers_only is an SFT setting; GRPO's loss is on the completions already")
-        if self.task != "sft" and self.recipe.tokens_per_update is not None:
+        if self.task == "grpo" and self.recipe.tokens_per_update is not None:
             raise ValueError("recipe.tokens_per_update is an SFT setting; GRPO's batch counts completions, "
                              "recipe.effective_batch")
         if self.milestones is not None and (isinstance(self.milestones, bool)
@@ -729,23 +956,107 @@ class TrainingJob:
                                             or not 0 < self.milestones <= 1):
             raise ValueError(f"milestones must be the share of the planned steps between milestones, above 0 and at "
                              f"most 1, not {self.milestones!r}")
+        if self.milestone_growth is not None:
+            if (isinstance(self.milestone_growth, bool) or not isinstance(self.milestone_growth, (int, float))
+                    or not self.milestone_growth > 1):
+                raise ValueError(f"milestone_growth must be above 1, the factor from one distance between "
+                                 f"milestones to the next, not {self.milestone_growth!r}")
+            if self.milestones is None:
+                raise ValueError("milestone_growth: no milestones; give milestones, the share of the planned steps "
+                                 "before the first milestone")
         if self.milestone_eval is not None and self.milestones is None:
             raise ValueError("milestone_eval: no milestones; give milestones, the share of the steps between them")
-        if (self.milestone_eval is None) != (self.milestone_scorer is None):
+        if self.task == "choice" and self.milestone_scorer is not None:
+            raise ValueError("milestone_scorer: a choice job counts the right candidates of milestone_eval's rows")
+        if self.task != "choice" and (self.milestone_eval is None) != (self.milestone_scorer is None):
             raise ValueError("milestone_eval and milestone_scorer go together: the rows to answer and what scores them")
-        if self.milestones is not None and self.task != "sft":
-            raise ValueError("milestones are an SFT setting")
+        if self.milestones is not None and self.task not in ("sft", "choice"):
+            raise ValueError("milestones are an SFT and choice setting")
         if self.overrides.milestone_engine is not None:
             if self.milestone_eval is None:
                 raise ValueError("overrides.milestone_engine answers the milestones' evaluation; give milestones and "
                                  "milestone_eval")
-            if self.method == "qlora":
+            if self.method in ("qlora", "nvfp4"):
                 raise ValueError("overrides.milestone_engine='vllm' shares 16-bit or FP8 expert stacks; method "
-                                 "'qlora' holds them in 4 bits")
+                                 f"{self.method!r} holds its weights in 4 bits")
         if self.report_to is not None and not (
                 isinstance(self.report_to, str)
                 or (isinstance(self.report_to, (list, tuple)) and all(isinstance(r, str) for r in self.report_to))):
             raise ValueError(f"report_to must be a name such as 'mlflow', or a list of names, not {self.report_to!r}")
+
+    def _check_choice(self) -> None:
+        """What a choice job takes (see meepsquared._choice_job), and what it refuses."""
+        if self.method not in CHOICE_METHODS:
+            raise ValueError(f"a choice job trains {' or '.join(repr(m) for m in CHOICE_METHODS)}, not {self.method!r}")
+        if self.data is None:
+            raise ValueError("data: required, a .jsonl or .parquet file of questions, or a list of them")
+        if self.split != SPLIT:
+            raise ValueError("split is the split of a Hugging Face dataset id, which a choice job does not read")
+        if self.eval_share is not None:
+            raise ValueError("eval_share: a choice job trains its rows in the order given; give eval_data")
+        for name in ("liger", "padding_free", "fused_lora", "compile_layers", "checkpointed_layers",
+                     "selective_layers", "micro_batch", "vllm", "milestone_engine"):
+            if getattr(self.overrides, name) is not None:
+                raise ValueError(f"overrides.{name} is not a choice setting"
+                                 + ("; a choice job reads several questions per forward pass by overrides.pass_tokens, "
+                                    "the padded tokens a pass reads at most" if name == "micro_batch" else ""))
+        for name in NOT_CHOICE_RECIPE:
+            if getattr(self.recipe, name) is not None:
+                raise ValueError(f"recipe.{name} is not a choice setting")
+        if self.gpus is not None and (isinstance(self.gpus, bool) or not isinstance(self.gpus, int) or self.gpus < 1):
+            raise ValueError(f"gpus is a whole number of GPUs, 1 or more, not {self.gpus!r}")
+        if self.start_from is not None and not isinstance(self.start_from, (str, os.PathLike)):
+            raise ValueError("start_from must be the path of a checkpoint folder or of a .pt file, not "
+                             f"{type(self.start_from).__name__}")
+        if self.milestone_weights is not None:
+            if self.milestone_weights not in CHOICE_METHODS:
+                raise ValueError(f"milestone_weights is one of {list(CHOICE_METHODS)}, not {self.milestone_weights!r}")
+            if self.milestone_eval is None:
+                raise ValueError("milestone_weights says which weights answer milestone_eval's rows; give "
+                                 "milestones and milestone_eval")
+            if not isinstance(self.model, (str, os.PathLike)):
+                raise ValueError("milestone_weights loads a second copy of the base: give model as an id or a path")
+        if isinstance(self.model, str) and self.tokenizer is not None:
+            raise ValueError("tokenizer is for a loaded model; with a model id or path meepsquared loads its tokenizer")
+        if not isinstance(self.model, str) and self.tokenizer is None:
+            raise ValueError("tokenizer: required when model is a loaded model")
+
+    def _check_tagging(self) -> None:
+        """What a tagging job takes (see meepsquared._tagging_job), and what it refuses."""
+        if self.method not in TAGGING_METHODS:
+            raise ValueError(f"a tagger trains {' or '.join(repr(m) for m in TAGGING_METHODS)}, not {self.method!r}")
+        if not isinstance(self.model, (str, os.PathLike)):
+            raise ValueError("model: a tagging job loads its encoder; give a model id or a path")
+        if self.tokenizer is not None:
+            raise ValueError("tokenizer: a tagging job loads the encoder's own")
+        if self.data is None:
+            raise ValueError("data: required, a CoNLL-U file, a .jsonl, .json or .parquet file with a 'tokens' "
+                             "column, a list of them, or a datasets.Dataset")
+        if self.split != SPLIT:
+            raise ValueError("split is the split of a Hugging Face dataset id, which a tagging job does not read")
+        for name, value in (("rewards", self.rewards), ("milestones", self.milestones),
+                            ("milestone_eval", self.milestone_eval), ("preprocessed", self.preprocessed),
+                            ("eval_every", self.eval_every)):
+            if value is not None:
+                raise ValueError(f"{name} is not a tagging setting"
+                                 + ("; a tagger is scored at the end of every epoch" if name == "eval_every" else ""))
+        for name in ("liger", "padding_free", "fused_lora", "compile_layers", "micro_batch", "vllm",
+                     "milestone_engine"):
+            if getattr(self.overrides, name) is not None:
+                raise ValueError(f"overrides.{name} is not a tagging setting")
+        for name in NOT_TAGGING_RECIPE:
+            if getattr(self.recipe, name) is not None:
+                raise ValueError(f"recipe.{name} is not a tagging setting"
+                                 + ("; a tagger's batch is recipe.tokens_per_update" if name == "effective_batch"
+                                    else ""))
+        if self.recipe.tokens_per_update == AUTO:
+            raise ValueError("recipe.tokens_per_update: a tagger's budget is a number of subwords; 'auto' is SFT's")
+        if self.method == "bottleneck":
+            for name in ("rank", "alpha", "dropout", "targets"):
+                if getattr(self.recipe, name) is not None:
+                    raise ValueError(f"recipe.{name} is a LoRA setting, and the method is 'bottleneck'")
+        elif self.recipe.bottleneck is not None:
+            raise ValueError("recipe.bottleneck is the width of bottleneck adapters, and the method is 'lora'")
 
     # The job as data
 
@@ -761,24 +1072,29 @@ class TrainingJob:
     def to_dict(self) -> dict:
         if not isinstance(self.model, str):
             raise ValueError("model is a loaded model; only a model id or a path can be written as data")
-        if self.data is not None and not isinstance(self.data, (str, os.PathLike)):
-            raise ValueError("data is a datasets.Dataset; only a dataset id or a file can be written as data")
+        if self.data is not None and not _files(self.data):
+            raise ValueError("data is a datasets.Dataset; only a dataset id, a file or a list of files can be written "
+                             "as data")
         if self.tokenizer is not None:
             raise ValueError("tokenizer is a loaded tokenizer, which cannot be written as data")
-        if self.eval_data is not None and not isinstance(self.eval_data, (str, os.PathLike)):
-            raise ValueError("eval_data is a loaded dataset; only a dataset id or a file can be written as data")
+        if self.eval_data is not None and not _files(self.eval_data):
+            raise ValueError("eval_data is a loaded dataset; only a dataset id, a file or a list of files can be "
+                             "written as data")
         if self.milestone_eval is not None and not isinstance(self.milestone_eval, (str, os.PathLike)):
             raise ValueError("milestone_eval is loaded rows; only a .jsonl file can be written as data")
-        out = {"model": self.model, "data": str(self.data) if self.data is not None else None, "task": self.task,
+        out = {"model": str(self.model), "data": _as_data(self.data), "task": self.task,
                "method": self.method, "steps": self.steps, "epochs": self.epochs,
                "rewards": [reward_name(r) for r in self.rewards] if self.rewards else None,
                "output": str(self.output) if self.output is not None else None, "split": self.split,
                "report_to": list(self.report_to) if isinstance(self.report_to, tuple) else self.report_to,
-               "eval_data": str(self.eval_data) if self.eval_data is not None else None,
+               "eval_data": _as_data(self.eval_data),
                "eval_split": self.eval_split, "eval_share": self.eval_share, "eval_every": self.eval_every,
                "timed_steps": self.timed_steps, "milestones": self.milestones,
+               "milestone_growth": self.milestone_growth,
                "preprocessed": str(self.preprocessed) if self.preprocessed is not None else None,
                "milestone_eval": str(self.milestone_eval) if self.milestone_eval is not None else None,
+               "start_from": str(self.start_from) if self.start_from is not None else None,
+               "milestone_weights": self.milestone_weights, "gpus": self.gpus,
                "milestone_scorer": (reward_name(self.milestone_scorer, "milestone_scorer")
                                     if self.milestone_scorer is not None else None),
                "recipe": self.recipe.to_dict() or None,
@@ -800,9 +1116,173 @@ class TrainingJob:
 
     # Planning and training
 
-    def plan(self) -> Plan:
-        """Load the model, add LoRA, measure, and build TRL's trainer as train() runs it; returns the plan."""
-        return self._prepare().plan
+    def plan(self, reuse=None, reused_from: str = "", measured_because: str = "") -> Plan:
+        """Load the model, add LoRA, measure, and build TRL's trainer as train() runs it; returns the plan.
+
+        reuse: an earlier plan (a Plan, or its to_dict()) whose measurements this plan takes instead of measuring,
+        without loading the model, when nothing they depend on changed; MeasureAgain says what did. A choice plan
+        reuses the time of a step, the memory and a milestone's time across any change of what they do not depend on
+        (see meepsquared._choice_job.reuse); an SFT plan reuses them only when the job differs in where its
+        milestones are. The caller vouches that the job runs on the GPU the measurements were made on (the earlier
+        plan's device): the plan cannot see it without loading. reused_from names the earlier plan for the plan's
+        line "measurements". measured_because: why this plan measures, for that line, when the caller tried a reuse
+        and was told to measure again."""
+        if reuse is not None:
+            if self._first is not None:
+                raise ValueError("a resumed training keeps its first session's plan; give no reuse")
+            earlier = reuse if isinstance(reuse, Plan) else Plan.from_dict(reuse)
+            if earlier.measurements is None:
+                raise MeasureAgain("the earlier plan keeps no measurements")
+            if earlier.task != self.task:
+                raise MeasureAgain(f"the earlier plan is of task {earlier.task}, and this job's is {self.task}")
+            if self.task == "choice":
+                from meepsquared import _choice_job
+
+                return _choice_job.reuse(self, earlier, reused_from)
+            if self.task == "sft":
+                return self._reuse_sft(earlier, reused_from)
+            raise MeasureAgain(f"a {self.task} plan reuses no measurements")
+        if self.task in ("sft", "grpo"):
+            fit = self._fitting()
+            if not fit.fits and not self.overrides.swap:
+                return self._unfitted_plan(fit)
+        plan = self._prepare().plan
+        if plan.measurements is not None and not any(d.name == "measurements" for d in plan.decisions):
+            plan.decisions = _ordered(plan.decisions + [Decision(
+                "measurements", "measurements", None, f"measured on {plan.device}",
+                measured_because or "no earlier plan given to reuse")])
+        return plan
+
+    def _written(self) -> bool:
+        """Whether the job can be written as data (to_dict), so that a later plan can compare it with its own."""
+        return (isinstance(self.model, str) and self.tokenizer is None and (self.data is None or _files(self.data))
+                and (self.eval_data is None or _files(self.eval_data))
+                and (self.milestone_eval is None or isinstance(self.milestone_eval, (str, os.PathLike))))
+
+    def _placement_free(self) -> dict:
+        """The job as data without where its milestones are."""
+        return {k: v for k, v in self.to_dict().items() if k not in ("milestones", "milestone_growth")}
+
+    def _reuse_sft(self, earlier: Plan, reused_from: str) -> Plan:
+        """The earlier SFT plan with the milestones placed again for this job, which differs from its job only in
+        where its milestones are; nothing measured or loaded."""
+        from meepsquared import _milestones, _sessions
+
+        found = earlier.measurements
+        if found.get("format") != SFT_MEASUREMENTS:
+            raise MeasureAgain(f"the earlier plan's measurements are of format {found.get('format')}, and this "
+                               f"Meep² reads {SFT_MEASUREMENTS}")
+        if not self._written():
+            raise MeasureAgain("the job holds loaded objects, which cannot be compared with the earlier plan's job")
+        mine = self._placement_free()
+        changed = sorted(k for k in set(mine) | set(found["job"]) if mine.get(k) != found["job"].get(k))
+        if changed:
+            raise MeasureAgain(f"an SFT plan lays out and measures its batches; it reuses them only when the job "
+                               f"differs in where its milestones are, and {', '.join(changed)} changed")
+        basis = found["placement"]
+        if self.milestones is not None and not basis["milestones_what"]:
+            raise MeasureAgain("the earlier plan placed no milestones, so it measured none")
+        planned, start, each = basis["planned_steps"], basis["start_step"], basis["milestone_seconds"]
+        decisions = [d for d in earlier.decisions if d.name not in ("milestones", "duration", "measurements")]
+        at = []
+        if self.milestones is None:
+            decisions.append(Decision("milestones", "milestones", None, "none", "no milestones given"))
+        else:
+            at = [s for s in _milestones.steps(planned, self.milestones, self.milestone_growth) if s > start]
+            decisions.append(Decision(
+                "milestones", "milestones", {"steps": at, basis["milestone_value_key"]: each},
+                f"{len(at)} at steps {_steps_text(at, self.milestone_growth is not None)}: {basis['milestones_what']}",
+                _milestones.spacing_text(planned, self.milestones, self.milestone_growth) + basis["milestones_why"]))
+        estimated = basis["estimated_without_milestones"]
+        milestone_seconds = each * len(at) if each is not None else 0.0
+        if earlier.seconds_per_step is not None and estimated is not None:
+            estimated += milestone_seconds
+            line = _sessions.time_line(earlier.seconds_per_step, estimated, planned - start, basis["evaluations"],
+                                       basis["eval_seconds"], len(at), milestone_seconds, basis["evaluations_counted"])
+        else:
+            estimated, line = None, "not timed"
+        decisions.append(Decision("duration", "time", earlier.seconds_per_step, line, earlier["duration"].reason))
+        decisions.append(_reused_decision(found, reused_from, "the batches, the time of a step, the memory and a "
+                                          "milestone's time", "only the milestones' steps changed"))
+        carried = {**found, "from": found.get("from") or reused_from}
+        return Plan(model=earlier.model, task=earlier.task, method=earlier.method, device=earlier.device,
+                    free_bytes=earlier.free_bytes, decisions=_ordered(decisions),
+                    seconds_per_step=earlier.seconds_per_step, estimated_seconds=estimated,
+                    peak_gpu_bytes=earlier.peak_gpu_bytes, peak_host_bytes=earlier.peak_host_bytes,
+                    memory_request_bytes=earlier.memory_request_bytes, measurements=carried)
+
+    def _fitting(self):
+        """What an SFT or GRPO job loads and whether it fits (meepsquared._fit), decided once. A resumed training
+        loads what its first session loaded; a model given loaded, what it is; off a CUDA GPU, or on several, auto
+        mode's method is LoRA, as the memory is not read here."""
+        from meepsquared import _checkpointing, _fit
+
+        if self._fit is not None:
+            return self._fit
+        recipe, overrides = self.recipe, self.overrides
+        length = recipe.max_length if recipe.max_length is not None else MAX_LENGTH
+        given = "the person's"
+        length_given = given if recipe.max_length is not None else "meepsquared's default"
+        if self._first is not None:
+            first = {d["name"]: d for d in self._first["decisions"]}
+            self._fit = _fit.Fit(self._first["method"], first["max_length"]["value"], True, None, None,
+                                 "as the first session loaded it", "as the first session trained")
+            return self._fit
+        if not isinstance(self.model, str):
+            four_bit = bool(getattr(self.model, "is_loaded_in_4bit", False))
+            fp8 = bool(getattr(self.model, "_meepsquared", {}).get("fp8", False))
+            loaded = self.method or ("qlora" if four_bit else "fp8" if fp8 else "lora")
+            self._fit = _fit.Fit(loaded, length, True, None, None, "as the model was loaded", length_given)
+            return self._fit
+        import torch
+
+        world = int(os.environ.get("WORLD_SIZE", 1))
+        if not torch.cuda.is_available() or world > 1:
+            why = "not on a CUDA GPU" if world == 1 else f"{world} processes: Meep²'s split across the GPUs decides"
+            self._fit = _fit.Fit(self.method or "lora", length, True, None, None,
+                                 given if self.method is not None else f"LoRA, auto mode's; the memory is not read "
+                                                                         f"before the load: {why}", length_given)
+            return self._fit
+        index = int(os.environ.get("LOCAL_RANK", 0))
+        free, total = _fit.free_before_load(index)
+        if overrides.vllm:
+            free -= int(_default_grpo("vllm_gpu_memory_utilization") * total)
+        margin = _checkpointing.margin(torch.device("cuda", index), free, total)
+        targets = recipe.targets if recipe.targets is not None else _default_targets()
+        shape = _fit.model_shape(self.model, targets)
+        optimizer = recipe.optimizer if recipe.optimizer is not None else OPTIMIZER
+        methods = ("lora",) if overrides.milestone_engine == "vllm" else _fit.AUTO_METHODS
+        fit = _fit.choose(shape, free, margin, self.method, recipe.max_length, MAX_LENGTH,
+                          recipe.rank if recipe.rank is not None else RANK,
+                          _checkpointing.optimizer_state_bytes(optimizer), liger=overrides.liger is not False,
+                          may_cut=self.task == "sft", methods=methods)
+        if not fit.fits and overrides.swap:
+            fit = dataclasses.replace(fit, swap=_fit.swap_way(index))
+        self._fit = fit
+        return fit
+
+    def _fit_decisions(self, fit) -> list:
+        """The plan's lines for the method and the memory the fit estimated."""
+        decisions = [Decision("method", "method", fit.method, METHOD_NAMES[fit.method], fit.method_reason,
+                              "user" if self.method is not None else "auto")]
+        if fit.need is not None:
+            text = fit.memory_text()
+            if fit.swap:
+                text += f". The person chose to swap: {fit.swap}"
+            decisions.append(Decision("fit", "fits", fit.fits, text,
+                                      "estimated before the load from the model's config; the measurement after "
+                                      "the load decides the batch and the checkpointed layers"))
+        return decisions
+
+    def _unfitted_plan(self, fit) -> Plan:
+        """The plan of a job that does not fit: its method, its length, and what it needs; nothing loaded."""
+        import torch
+
+        index = int(os.environ.get("LOCAL_RANK", 0))
+        decisions = self._fit_decisions(fit) + [
+            Decision("max_length", "tokens", fit.max_length, f"up to {fit.max_length} per example", fit.length_reason)]
+        return Plan(model=self.model, task=self.task, method=fit.method, device=torch.cuda.get_device_name(index),
+                    free_bytes=fit.free, decisions=_ordered(decisions), fits=False, needed_bytes=fit.need.total)
 
     def trainer(self):
         """TRL's SFTTrainer or GRPOTrainer, set up as train() would run it, not trained."""
@@ -831,7 +1311,7 @@ class TrainingJob:
         stop = (_sessions.Stop(stop_file, stop_on_sigterm, status) if stop_file is not None or stop_on_sigterm
                 else None)
         try:
-            return self._train(resume, stop, status)
+            return self._train(resume, stop, status, losses_file)
         except Exception as error:
             if status is not None:
                 status.update(state="failed", error=f"{type(error).__name__}: {error}")
@@ -840,8 +1320,14 @@ class TrainingJob:
             if stop is not None:
                 stop.close()
 
-    def _train(self, resume: bool, stop, status) -> Result:
+    def _train(self, resume: bool, stop, status, losses_file=None) -> Result:
         import torch
+
+        if not resume and self.task in ("sft", "grpo"):
+            fit = self._fitting()
+            if not fit.fits and not self.overrides.swap:
+                raise RuntimeError(f"this training does not fit the memory it has: it {fit.memory_text()}. "
+                                   "Train it with overrides.swap set to choose that, or lower max_length")
 
         from meepsquared import _batches, _milestones, _sessions, _unified_memory
 
@@ -878,13 +1364,21 @@ class TrainingJob:
             status.update(state="training", plan=prepared.plan.to_dict(), step=step,
                           total_steps=prepared.plan["length"].value)
         milestones = None
-        if prepared.milestones is not None:
+        if prepared.milestones is not None and self.task == "choice":
+            from meepsquared import _choice_job
+
+            milestones = _choice_job.ChoiceMilestones(trainer, output, prepared.milestones, prepared.milestone_rows,
+                                                      prepared.choice["config"], prepared.choice["earlier"],
+                                                      status=status, report=report,
+                                                      answering=prepared.choice.get("answering"))
+            trainer.add_callback(milestones)
+        elif prepared.milestones is not None:
             # After Report: the time of a milestone is taken out of the steps'
             milestones = _milestones.Milestones(trainer, output, prepared.milestones, prepared.milestone_rows,
                                                 prepared.milestone_scorer, status=status, report=report,
                                                 engine=getattr(prepared.model, "_meepsquared", {}).get("engine"))
             trainer.add_callback(milestones)
-        if os.environ.get("MEEPSQUARED_QUIET") != "1":
+        if os.environ.get("MEEPSQUARED_QUIET") != "1" and _sessions.main_process():
             print(prepared.plan, flush=True)
         device = next(prepared.model.parameters()).device
         on_gpu = device.type == "cuda"
@@ -902,6 +1396,9 @@ class TrainingJob:
         losses = [entry["loss"] for entry in state.log_history if "loss" in entry]
         evaluations = [{"step": entry["step"], "eval_loss": entry["eval_loss"]} for entry in state.log_history
                        if "eval_loss" in entry]
+        if self.task == "tagging":
+            # Every epoch's scores, a resumed training's earlier sessions' too
+            evaluations = list(prepared.scores.records)
         if status is not None:
             status.update(state="paused" if paused else "completed", step=state.global_step, checkpoint=latest)
         return Result(steps=state.global_step, seconds=seconds, final_loss=losses[-1] if losses else None,
@@ -984,8 +1481,9 @@ class TrainingJob:
                                  "loaded already; load it with them set")
             four_bit = bool(getattr(model, "is_loaded_in_4bit", False))
             fp8 = bool(model._meepsquared.get("fp8", False))
-            loaded_as = "qlora" if four_bit else "fp8" if fp8 else "lora"
-            if loaded_as != self.method:
+            nvfp4 = bool(model._meepsquared.get("nvfp4", False))
+            loaded_as = "qlora" if four_bit else "fp8" if fp8 else "nvfp4" if nvfp4 else "lora"
+            if self.method is not None and loaded_as != self.method:
                 raise ValueError(f"method={self.method!r}, and the model was loaded for {loaded_as!r}")
             model.max_seq_length = max_length
             loading = [Decision("loading", "loading", "given", "the model as given, loaded by the caller"),
@@ -999,8 +1497,11 @@ class TrainingJob:
         loading = [Decision("loading", "loading", "shard_by_shard" if shared else "whole",
                             f"shard by shard to GPU {local_rank}" if shared else f"to GPU {local_rank}",
                             "the GPU shares the system's memory" if shared else "")]
-        kwargs = {"max_seq_length": max_length, "load_in_4bit": self.method == "qlora",
-                  "load_in_fp8": self.method == "fp8"}
+        # LoRA on the expert stacks needs them as parameters, so with it they stay in 16 bits under QLoRA
+        method = self._fitting().method
+        kwargs = {"max_seq_length": max_length, "load_in_4bit": method == "qlora",
+                  "load_in_fp8": method == "fp8", "load_in_nvfp4": method == "nvfp4",
+                  "experts_4bit": not self.recipe.experts}
         if overrides.attention is not None:
             kwargs["attn_implementation"] = overrides.attention
         if overrides.liger is not None:
@@ -1057,9 +1558,9 @@ class TrainingJob:
         if version < VLLM_TRL:
             raise ValueError(f"overrides.vllm=True needs TRL {VLLM_TRL[0]}.{VLLM_TRL[1]} or later, and TRL "
                              f"{trl.__version__} is installed")
-        if self.method == "fp8":
-            raise ValueError("overrides.vllm=True with method='fp8': meepsquared does not send weights held as FP8 to "
-                             "vLLM; use method 'lora' or 'qlora'")
+        if self.method in ("fp8", "nvfp4"):
+            raise ValueError(f"overrides.vllm=True with method={self.method!r}: meepsquared does not send weights held "
+                             "as FP8 or NVFP4 to vLLM; use method 'lora' or 'qlora'")
         if importlib.util.find_spec("vllm") is None:
             raise ValueError("overrides.vllm=True, and vLLM is not installed; "
                              "https://thinkube.org/meepsquared/grpo.html says which vLLM matches your PyTorch")
@@ -1228,6 +1729,16 @@ class TrainingJob:
     def _prepare(self) -> _Prepared:
         if self._prepared is not None:
             return self._prepared
+        if self.task == "tagging":
+            from meepsquared import _tagging_job
+
+            self._prepared = _tagging_job.prepare(self)
+            return self._prepared
+        if self.task == "choice":
+            from meepsquared import _choice_job
+
+            self._prepared = _choice_job.prepare(self)
+            return self._prepared
         import torch
 
         from trl import GRPOConfig, SFTConfig
@@ -1240,12 +1751,19 @@ class TrainingJob:
         output = self._output(self.model)
         # A resumed training: the first session's decisions, by name
         first = {d["name"]: d for d in self._first["decisions"]} if self._first is not None else None
+        fit = self._fitting()
+        method = fit.method
+        fit_decisions = self._fit_decisions(fit)
         dataset = source = eval_source = None
         if self.task == "sft":
             # The data is preprocessed (tokenized, checked, cut) before the model loads: by the caller, into
-            # the folder given as `preprocessed`, else here, into the output folder
+            # the folder given as `preprocessed`, else here, into the output folder. A length the fit lowered
+            # cuts the data again, here
             folder = self.preprocessed
-            if folder is None:
+            if fit.max_length != (recipe.max_length if recipe.max_length is not None else MAX_LENGTH):
+                cut = dataclasses.replace(self, recipe=dataclasses.replace(recipe, max_length=fit.max_length))
+                folder = _preprocess.preprocess(cut, Path(output) / PREPROCESSED, say=_say).folder
+            elif folder is None:
                 folder = _preprocess.preprocess(self, Path(output) / PREPROCESSED, say=_say).folder
             report = _preprocess.report_of(folder)
             kind, source, eval_source, rows = report["kind"], report["source"], report["eval_source"], report["rows"]
@@ -1254,15 +1772,17 @@ class TrainingJob:
             kind, columns = data_format(dataset.column_names, self.task)
             rows = len(dataset)
         rewards = [load_reward(r) for r in self.rewards] if self.rewards else None
-        max_length = recipe.max_length if recipe.max_length is not None else MAX_LENGTH
+        max_length = fit.max_length
 
         model, tokenizer, decisions = self._load(max_length)
+        decisions.extend(fit_decisions)
         base_dtype = model.get_input_embeddings().weight.dtype
         dtype_name = str(base_dtype).removeprefix("torch.")
         device = next(model.parameters()).device
         weights = {"lora": f"{dtype_name}", "qlora": f"4-bit NF4, computing in {dtype_name}",
-                   "fp8": f"FP8 e4m3, computing in {dtype_name}"}[self.method]
-        decisions.append(Decision("weights", "weights", self.method, weights, f"method {self.method}"))
+                   "fp8": f"FP8 e4m3, computing in {dtype_name}",
+                   "nvfp4": f"NVFP4 weights and inputs (Transformer Engine), computing in {dtype_name}"}[method]
+        decisions.append(Decision("weights", "weights", method, weights, f"method {method}"))
 
         # Counted before LoRA; a 4-bit weight packs two parameters in a byte, and its quant_state has its shape
         parameters = sum(p.quant_state.shape.numel() if getattr(p, "quant_state", None) is not None else p.numel()
@@ -1468,7 +1988,9 @@ class TrainingJob:
 
         def largest_fitting(start: int, smaller: Callable[[int], int], as_budget: bool = False) -> int:
             """From `start` down, by `smaller`: the first micro-batch that fits with every layer checkpointed;
-            as_budget, each one with a budget of its own rows."""
+            as_budget, each one with a budget of its own rows. A training the person chose to swap trains one."""
+            if fit.swap:
+                return 1
             micro = start
             while not fits(micro, micro if as_budget else slots):
                 if micro == 1:
@@ -1559,6 +2081,11 @@ class TrainingJob:
             whole_why = (f"the fewest layers recomputed whole that fit with {overrides.selective_layers} "
                          f"selective; {checkpoint_why}")
             layout = _checkpointing.Recompute(whole_auto, overrides.selective_layers)
+        elif fit.swap:
+            # Swapping, the least memory: every layer recomputed whole
+            layout = _checkpointing.Recompute(layer_count, 0)
+            whole_auto, selective_auto = layer_count, 0
+            whole_why = f"the person chose to swap, and the least memory is every layer recomputed; {checkpoint_why}"
         else:
             layout = auto_layout
         # Set as a layout, so that the trainer takes the layers as they are and does not measure again
@@ -1621,7 +2148,7 @@ class TrainingJob:
         decisions.append(Decision("max_length", "tokens", max_length,
                                   f"up to {max_length} per example"
                                   + (", prompt and completion" if self.task == "grpo" else ""),
-                                  "as given" if recipe.max_length is not None else "TRL's SFTConfig default"))
+                                  "as given" if recipe.max_length is not None else fit.length_reason))
         if self.task == "grpo":
             decisions.append(_decide("generations", "generations", recipe.generations, generations, str,
                                      "TRL's default"))
@@ -1726,6 +2253,7 @@ class TrainingJob:
         decisions.append(Decision("length", "length", planned, length,
                                   "as given" if self.steps or self.epochs else "one epoch, as no steps were given"))
         evaluations = eval_batches = 0
+        eval_seconds = 0.0
         if eval_prepared is not None:
             eval_count = len(eval_prepared)
             eval_batches = math.ceil(math.ceil(eval_count / world) / micro)
@@ -1804,7 +2332,7 @@ class TrainingJob:
             # against the budget. A peak over it puts more layers to recompute whole and times again.
             timing, layout, corrected = _timed_steps_fitting(
                 trainer, peft_model, largest, accumulation, timed, eval_largest, layout, figures, layer_count,
-                device, overrides.checkpointed_layers is not None, margin_bytes)
+                device, overrides.checkpointed_layers is not None, None if fit.swap else margin_bytes)
             if corrected:
                 for i, d in enumerate(decisions):
                     if d.name == "checkpointed_layers":
@@ -1840,10 +2368,10 @@ class TrainingJob:
         if self.milestones is not None:
             if int(os.environ.get("WORLD_SIZE", "1")) > 1:
                 raise ValueError("milestones run on one process, and this training runs on several")
-            milestone_at = _milestones.steps(planned, self.milestones)
+            milestone_at = _milestones.steps(planned, self.milestones, self.milestone_growth)
             each = None
             what = f"the adapter saved apart in {output}/{_milestones.FOLDER}/step-<N>"
-            why = f"every {self.milestones:g} of the {planned} planned steps, and the last"
+            why = _milestones.spacing_text(planned, self.milestones, self.milestone_growth)
             if self.milestone_eval is not None:
                 milestone_rows = _milestones.rows(self.milestone_eval)
                 for row in milestone_rows:
@@ -1872,19 +2400,25 @@ class TrainingJob:
                     why += f"; the generation: {generation_why}; the scorer's time is not counted"
             decisions.append(Decision("milestones", "milestones",
                                       {"steps": milestone_at, "generation_seconds": each},
-                                      f"{len(milestone_at)} at steps {_steps_text(milestone_at)}: {what}", why))
+                                      f"{len(milestone_at)} at steps "
+                                      f"{_steps_text(milestone_at, self.milestone_growth is not None)}: {what}", why))
         else:
             decisions.append(Decision("milestones", "milestones", None, "none", "no milestones given"))
         duration = "not timed"
         if seconds_per_step is not None:
-            duration = (f"about {seconds_per_step:.3g} s per step, {_sessions.duration_text(estimated)} for "
-                        f"{planned} steps")
-            if evaluations:
-                duration += f" with {evaluations} evaluations ({_sessions.duration_text(eval_seconds)} of it)"
-            if milestone_seconds:
-                duration += (f" and {len(milestone_at)} milestones ({_sessions.duration_text(milestone_seconds)} "
-                             "of it)")
+            duration = _sessions.time_line(seconds_per_step, estimated, planned, evaluations or 0, eval_seconds,
+                                           len(milestone_at or []), milestone_seconds)
         decisions.append(Decision("duration", "time", seconds_per_step, duration, time_why))
+        placement = {
+            "planned_steps": planned, "start_step": 0,
+            "estimated_without_milestones": (estimated - milestone_seconds) if estimated is not None else None,
+            "milestone_seconds": each if self.milestones is not None else None,
+            "milestones_what": what if self.milestones is not None else "",
+            "milestones_why": (why[len(_milestones.spacing_text(planned, self.milestones, self.milestone_growth)):]
+                               if self.milestones is not None else ""),
+            "milestone_value_key": "generation_seconds",
+            "evaluations": evaluations or 0, "eval_seconds": eval_seconds if evaluations else 0.0,
+            "evaluations_counted": True}
 
         # The memory, measured over the timed steps and the evaluation pass
         peak_gpu = peak_host = request = None
@@ -1915,9 +2449,12 @@ class TrainingJob:
                                             self._first["memory_request_bytes"])
         device_name = torch.cuda.get_device_name(device) if device.type == "cuda" else "the CPU"
         plan = Plan(model=self.model if isinstance(self.model, str) else str(model.config._name_or_path),
-                    task=self.task, method=self.method, device=device_name, free_bytes=free_bytes,
+                    task=self.task, method=method, device=device_name, free_bytes=free_bytes,
                     decisions=_ordered(decisions), seconds_per_step=seconds_per_step, estimated_seconds=estimated,
-                    peak_gpu_bytes=peak_gpu, peak_host_bytes=peak_host, memory_request_bytes=request)
+                    peak_gpu_bytes=peak_gpu, peak_host_bytes=peak_host, memory_request_bytes=request,
+                    measurements=({"task": "sft", "format": SFT_MEASUREMENTS, "job": self._placement_free(),
+                                   "placement": placement, "device": device_name}
+                                  if first is None and self._written() else None))
         self._prepared = _Prepared(peft_model, tokenizer, trainer, plan, output, milestones=milestone_at,
                                    milestone_rows=milestone_rows, milestone_scorer=milestone_scorer)
         return self._prepared
@@ -1930,22 +2467,25 @@ TIMING_ATTEMPTS = 10
 RESUMED = ("micro_batch", "checkpointed_layers", "selective_layers", "duration", "memory", "milestones")
 
 # The order of the plan's lines: how the model runs, then how it learns, then what it learns from
-ORDER = ["loading", "allocator_cap", "weights", "attention", "padding_free", "liger", "fused_lora", "compile_layers",
+ORDER = ["gpus", "method", "fit", "loading", "allocator_cap", "weights", "attention", "padding_free", "liger", "fused_lora", "compile_layers",
          "checkpointed_layers", "selective_layers", "allocator", "vllm", "tokens_per_update", "effective_batch",
          "micro_batch",
          "accumulation", "order", "rank",
          "alpha", "dropout", "targets", "experts", "optimizer", "learning_rate", "schedule", "warmup_steps",
-         "max_grad_norm", "weight_decay", "length", "duration", "memory", "evaluation", "milestones", "milestone_engine",
+         "max_grad_norm", "weight_decay", "length", "duration", "shares", "memory", "measurements", "evaluation", "milestones",
+         "milestone_weights", "milestone_engine",
          "data_checks",
-         "source_weights", "max_length", "answers_only",
+         "source_weights", "max_length", "answers_only", "labels", "words", "bottleneck", "head_dropout", "keep",
+         "decode", "choice_head", "set_layers", "none_output", "candidates_per_pass", "pass_tokens", "head_learning_rate", "head_only", "start_from",
+         "train_group_column",
          "generations",
          "max_completion_length", "temperature", "top_p", "top_k", "chat_template_kwargs", "data", "report_to",
          "output"]
 
 
-def _steps_text(steps: list) -> str:
-    """Steps as a short list: all of them up to six, else the first three, an ellipsis and the last."""
-    shown = steps if len(steps) <= 6 else steps[:3] + ["..."] + steps[-1:]
+def _steps_text(steps: list, whole: bool = False) -> str:
+    """Steps as a short list: all of them up to six (or whole), else the first three, an ellipsis and the last."""
+    shown = steps if whole or len(steps) <= 6 else steps[:3] + ["..."] + steps[-1:]
     return ", ".join(f"{s:,}" if isinstance(s, int) else s for s in shown)
 
 
@@ -1954,6 +2494,19 @@ def _ordered(decisions: list) -> list:
     if unknown:
         raise RuntimeError(f"the plan has no place for the decisions {unknown}; add them to ORDER in meepsquared.job")
     return sorted(decisions, key=lambda d: ORDER.index(d.name))
+
+
+def _default_grpo(name: str):
+    """GRPOConfig's default for the field."""
+    from trl import GRPOConfig
+
+    return _default(GRPOConfig, name)
+
+
+def _default_targets() -> list:
+    from meepsquared.models import DEFAULT_TARGETS
+
+    return DEFAULT_TARGETS
 
 
 def _default(config_cls, name: str):
@@ -1984,7 +2537,7 @@ def _liger_text(args) -> str:
 
 
 def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: int, eval_shape, layout, figures,
-                         layer_count: int, device, layout_given: bool, margin: Optional[int]):
+                         layer_count: int, device, layout_given: bool, margin: Optional[int], inputs_of=None):
     """Time the steps on the largest micro-batch (meepsquared._sessions.time_steps) and check their real peak
     against the memory.
 
@@ -1996,19 +2549,21 @@ def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: i
     layout fits, the layouts between it and the last that did not are
     timed the same way, until none is left between. A layout given by hand
     is not changed: the error says what happened. Returns (timing, layout,
-    text), the text saying what was corrected, "" when nothing.
+    text), the text saying what was corrected, "" when nothing. inputs_of: how a batch of a shape is made (see
+    meepsquared._sessions.time_steps), a language model's when None.
     """
     import torch
 
     from meepsquared import _checkpointing, _sessions
 
+    inputs_of = inputs_of if inputs_of is not None else _sessions.language_model_inputs
     budget = _checkpointing.peak_budget(device, margin) if margin is not None else None
     corrected = ""
     failed = None  # the most layers recomputed whole that did not fit
     fitting = None  # (layers recomputed whole, timing, layout) of the fewest that fit
     for attempt in range(TIMING_ATTEMPTS):
         try:
-            timing = _sessions.time_steps(trainer, shape, accumulation, timed, eval_shape)
+            timing = _sessions.time_steps(trainer, shape, accumulation, timed, eval_shape, inputs_of)
             peak = timing.peak_gpu_allocated_bytes
             if budget is None or peak is None or peak <= budget:
                 if fitting is None or layout.whole < fitting[0]:

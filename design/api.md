@@ -47,6 +47,30 @@ meepsquared plan for meta-llama/Llama-3.1-8B-Instruct, LoRA, on NVIDIA GB10 (122
   allocator    expandable segments
 ```
 
+A plan keeps what it measured, with what each measurement depends on.
+`job.plan(reuse=earlier_plan, reused_from="...")` makes the plan of a changed
+job from an earlier plan's measurements, without loading the model, when
+nothing they depend on changed; otherwise it raises `MeasureAgain`, saying
+what changed, and `job.plan()` measures. A choice plan reuses the time of a
+step, the memory and a milestone's time across any change but the model, the
+method, the attention, the LoRA rank and targets, the head and the candidates
+per pass, as long as the data's longest question reads no more tokens than the
+one measured: a step's time is priced on the measured line at the new data's
+mean question. An SFT plan reuses its measurements only when the job differs in
+where its milestones are. The plan's line `measurements` says what it reused
+and from which plan, or that it measured. The caller vouches that the job runs
+on the GPU of the earlier plan (its `device`).
+
+A choice job whose model fits on one GPU trains on several with `gpus=N`,
+launched as N processes (`torchrun --nproc_per_node N -m meepsquared train
+job.yaml`). Each process holds its own copy of the model and reads every N-th
+question, so an update's questions are shared out among the GPUs; the
+gradients of the adapter and the head are summed among them before the
+optimizer step, and the update is the one a single GPU makes from the same
+questions. The plan times the questions on every GPU at once and the sum of
+the gradients, and asks memory for every process. A milestone's rows are
+shared out the same way.
+
 ### What the user gives
 
 | Field | Meaning | Default |
@@ -128,6 +152,19 @@ steps: 1000
 `m2.TrainingJob.from_dict(...)` and `job.to_dict()`; `python -m meepsquared train job.yaml`.
 The plan and the result are data too (`plan.to_dict()`), so a platform can show
 them.
+
+### Long work shows its results as it goes
+
+Every part of Meep² that can run longer than a few minutes (a training, a
+milestone, a scoring, a preprocessing) follows two rules from its first version:
+
+- It reports its results so far while it runs, not only a count: a training
+  its loss at each step, a milestone or a scoring the share right so far,
+  overall and by group. Whoever waits can tell early whether the wait is
+  worth it.
+- It keeps what it has done as it goes: a checkpoint, or each answer written
+  when it is found. A run stopped by a failure, a power cut or a person goes
+  on from there, and loses only the work since the last thing it kept.
 
 ## What changes
 

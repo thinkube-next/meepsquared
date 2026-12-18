@@ -136,10 +136,18 @@ def test_the_command_stops_with_the_stop_file_and_resumes(tokenizer, tmp_path, m
     assert not (output / "adapter_model.safetensors").exists()
 
     stop.unlink()
-    assert cli.main(args + ["--resume"]) == 0
+    merged = tmp_path / "merged"
+    assert cli.main(args + ["--resume", "--merged", str(merged)]) == 0
     written = json.loads(status.read_text())
     assert written["state"] == "completed" and written["step"] == STEPS and written["error"] is None
     assert (output / "adapter_model.safetensors").exists()
+    # The completed training's model, merged, beside its adapter
+    assert (merged / "config.json").exists() and list(merged.glob("*.safetensors"))
+
+
+def test_a_plan_has_no_merged_model():
+    with pytest.raises(SystemExit):
+        cli.main(["train", "job.yaml", "--plan-only", "--merged", "out"])
 
 
 def test_the_status_file_follows_the_training(tokenizer, tmp_path, monkeypatch):
@@ -158,7 +166,7 @@ def test_the_status_file_follows_the_training(tokenizer, tmp_path, monkeypatch):
 
     assert set(writes[0]) == {"state", "step", "total_steps", "loss", "seconds_per_step", "eta_seconds",
                               "checkpoint", "plan", "error", "eval_loss", "eval_step", "milestones",
-                              "milestone_seconds", "next_milestone", "updated"}
+                              "milestone_seconds", "next_milestone", "milestone_running", "memory", "updated"}
     assert writes[0]["state"] == "planning" and writes[0]["plan"] is None
     training = [w for w in writes if w["state"] == "training"]
     assert training[0]["step"] == 0 and training[0]["total_steps"] == STEPS
