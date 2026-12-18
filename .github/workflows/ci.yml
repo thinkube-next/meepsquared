@@ -15,6 +15,6 @@ jobs:
           python-version: "3.12"
       # The CPU build of the torch the package is tested with: the tests run a tiny
       # model, and the package does not depend on torch (the environment provides it)
-      - run: pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -e ".[test]"
       - run: pytest -q
