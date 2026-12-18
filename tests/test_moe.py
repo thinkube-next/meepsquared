@@ -107,8 +107,10 @@ def test_fp8_expert_stacks_compute_what_their_dequantized_weights_compute(moe):
     out_fp8, grads_fp8 = run(fp8, ids)
     assert relative(out_fp8, out_twin) < 2e-2
     assert grads_twin.keys() == grads_fp8.keys() and any("experts" in n for n in grads_fp8)
+    # a gradient passes two e4m3 roundings, the activations forward and the gradient back, each one off by up to
+    # 2**-4 of its value: the largest error stays within one such step of the largest gradient
     for name in grads_twin:
-        assert relative(grads_fp8[name], grads_twin[name]) < 3e-2, name
+        assert relative(grads_fp8[name], grads_twin[name]) < 2**-4, name
     # the quantization itself is small next to what the adapters do
     out_bf16, _ = run(routed, ids)
     with torch.no_grad(), routed.disable_adapter():

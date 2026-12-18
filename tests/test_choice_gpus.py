@@ -3,7 +3,9 @@
 
 """A choice job on several GPUs (TrainingJob.gpus): a launch of that many processes, each with its own copy of the
 model, the update's questions shared out among them and their gradients summed. Here the processes run on the CPU,
-joined by Gloo, as the GPUs' are by NCCL."""
+joined by Gloo, as the GPUs' are by NCCL, on a machine with GPUs too: the launched processes see no GPU
+(CUDA_VISIBLE_DEVICES), and the process of the test, whose one-process training they are compared with, sees none
+either."""
 
 import json
 import os
@@ -24,6 +26,20 @@ from test_choice import make_job, rows, write
 # reads questions 0 and 2 of the first update, both head-only, and has no gradient of the adapter at its step; the
 # second one reads 1 and 3, and question 3 trains the adapter.
 RECIPE = {"effective_batch": 4, "head_only": 3}
+
+
+@pytest.fixture(autouse=True)
+def on_the_cpu(monkeypatch):
+    """The launched processes inherit an environment without GPUs: they read CUDA's devices when they import
+    meepsquared, before their own code runs. This process has read them already, so it is told there are none."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+
+def launched_on_the_cpu(rank: int, world: int, port: int) -> None:
+    """A launched process's environment: its rank in the launch."""
+    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world), MASTER_ADDR="127.0.0.1",
+                      MASTER_PORT=str(port))
 
 
 @pytest.fixture
@@ -47,8 +63,7 @@ def logged_losses(trainer) -> list:
 
 def train_in(rank: int, world: int, port: int, tokenizer, folder: str) -> None:
     """One process of a launch of `world`: trains the job and, as process 0, writes what it trained."""
-    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world), MASTER_ADDR="127.0.0.1",
-                      MASTER_PORT=str(port))
+    launched_on_the_cpu(rank, world, port)
     folder = Path(folder)
     # The plan times the steps and the sum of the gradients among the processes, which leaves the weights as they were
     job = make_job(tokenizer, folder, output=f"out-{world}", data=str(folder / "train.jsonl"), gpus=world,
@@ -111,8 +126,7 @@ def test_measurements_on_one_gpu_are_not_reused_for_two(tokenizer, tmp_path):
 
 def train_groups_in(rank: int, world: int, port: int, tokenizer, folder: str) -> None:
     """One process of a launch of `world` training with a loss by group; process 0 writes the logs."""
-    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world), MASTER_ADDR="127.0.0.1",
-                      MASTER_PORT=str(port))
+    launched_on_the_cpu(rank, world, port)
     folder = Path(folder)
     job = make_job(tokenizer, folder, output=f"groups-{world}", data=str(folder / "grouped.jsonl"), gpus=world,
                    report_to=[], recipe={**RECIPE, "train_group_column": "question"}, timed_steps=1)
@@ -144,8 +158,7 @@ def test_each_groups_loss_on_two_processes_is_the_one_process_loss(tokenizer, tm
 
 def evaluate_groups_in(rank: int, world: int, port: int, tokenizer, folder: str) -> None:
     """One process of a launch of `world` training with an evaluation by group; process 0 writes the logs."""
-    os.environ.update(RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(world), MASTER_ADDR="127.0.0.1",
-                      MASTER_PORT=str(port))
+    launched_on_the_cpu(rank, world, port)
     folder = Path(folder)
     job = make_job(tokenizer, folder, output=f"eval-groups-{world}", eval_data=str(folder / "eval.jsonl"),
                    eval_every=1, gpus=world, report_to=[], recipe=RECIPE, timed_steps=1)
