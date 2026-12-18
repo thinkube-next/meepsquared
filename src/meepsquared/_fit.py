@@ -197,14 +197,15 @@ def choose(s: Shape, free: int, margin: int, method: Optional[str], max_length: 
 
 def free_before_load(device_index: int) -> tuple:
     """(free, total) bytes for a model not yet loaded: the GPU's free memory, or on a GPU that shares the system's
-    memory what the system has available less the headroom the allocator's cap keeps."""
+    memory what the system has available less the headroom the allocator's cap keeps, and no more than the GPU's
+    total memory, which is a job's share of the GPU where HAMi-core limits it."""
     import torch
 
     from meepsquared import _unified_memory
 
     if _unified_memory.shares_system_memory(device_index):
         total = torch.cuda.get_device_properties(device_index).total_memory
-        return max(_unified_memory.available_memory() - _unified_memory.HEADROOM, 0), total
+        return min(max(_unified_memory.available_memory() - _unified_memory.HEADROOM, 0), total), total
     return torch.cuda.mem_get_info(device_index)
 
 
