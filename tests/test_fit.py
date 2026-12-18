@@ -102,3 +102,20 @@ def test_the_gb10_refuses_swap(monkeypatch):
     monkeypatch.setattr(_unified_memory, "shares_system_memory", lambda device=0: True)
     with pytest.raises(RuntimeError, match="pinned"):
         _fit.swap_way(0)
+
+
+def test_the_free_memory_on_a_gb10_is_no_more_than_the_gpus_total(monkeypatch):
+    # A job that shares the GPU: HAMi-core reports its share, 40 GiB, as the GPU's total memory, while the system
+    # has 100 GiB available
+    import types
+
+    import torch
+
+    from meepsquared import _unified_memory
+
+    monkeypatch.setattr(_unified_memory, "shares_system_memory", lambda device=0: True)
+    monkeypatch.setattr(_unified_memory, "available_memory", lambda: 100 * GIB)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: types.SimpleNamespace(total_memory=40 * GIB))
+    assert _fit.free_before_load(0) == (40 * GIB, 40 * GIB)
+    monkeypatch.setattr(_unified_memory, "available_memory", lambda: 30 * GIB)
+    assert _fit.free_before_load(0) == (30 * GIB - _unified_memory.HEADROOM, 40 * GIB)

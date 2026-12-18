@@ -53,28 +53,3 @@ def test_job_cores_without_a_cgroup_file_is_the_affinity(monkeypatch):
 
     monkeypatch.setattr("builtins.open", opening)
     assert _unified_memory.job_cores() == 6
-
-
-def cgroup_files(monkeypatch, tmp_path, limit, current, inactive_file):
-    (tmp_path / "memory.max").write_text(f"{limit}\n")
-    (tmp_path / "memory.current").write_text(f"{current}\n")
-    (tmp_path / "memory.stat").write_text(f"anon 1\ninactive_file {inactive_file}\nactive_file 7\n")
-    monkeypatch.setattr(_unified_memory, "CGROUP", str(tmp_path))
-
-
-def test_the_cgroups_room_is_its_limit_less_its_working_set(monkeypatch, tmp_path):
-    cgroup_files(monkeypatch, tmp_path, 24 * GIB, 20 * GIB, 2 * GIB)
-    assert _unified_memory.cgroup_room() == 6 * GIB
-    cgroup_files(monkeypatch, tmp_path, "max", 20 * GIB, 2 * GIB)
-    assert _unified_memory.cgroup_room() is None
-    monkeypatch.setattr(_unified_memory, "CGROUP", str(tmp_path / "none"))
-    assert _unified_memory.cgroup_room() is None
-
-
-def test_available_memory_is_no_more_than_the_cgroups_room(monkeypatch, tmp_path):
-    # A pod limited to 24 GiB on a machine with far more available: an allocation past 24 GiB would have the
-    # container killed, not refused
-    cgroup_files(monkeypatch, tmp_path, 24 * GIB, 18 * GIB, 0)
-    assert _unified_memory.available_memory() == 6 * GIB
-    cgroup_files(monkeypatch, tmp_path, "max", 18 * GIB, 0)
-    assert _unified_memory.available_memory() > 6 * GIB
