@@ -124,6 +124,9 @@ def test_each_milestone_keeps_the_adapter_and_scores_the_answers(chat_tokenizer,
         assert len((folder / "generations.jsonl").read_text().splitlines()) == len(ROWS)
     logged = [entry for entry in job.trainer().state.log_history if "milestone/hare/rows" in entry]
     assert [entry["step"] for entry in logged] == [3, 6]
+    # A milestone's scores do not take the place of its step's loss
+    losses = [entry["step"] for entry in job.trainer().state.log_history if "loss" in entry]
+    assert losses == list(range(1, STEPS + 1))
     written = json.loads(status.read_text())
     assert [m["step"] for m in written["milestones"]] == [3, 6]
     assert written["next_milestone"] is None and written["milestone_seconds"] is not None
