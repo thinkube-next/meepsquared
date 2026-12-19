@@ -119,3 +119,65 @@ def test_the_free_memory_on_a_gb10_is_no_more_than_the_gpus_total(monkeypatch):
     assert _fit.free_before_load(0) == (40 * GIB, 40 * GIB)
     monkeypatch.setattr(_unified_memory, "available_memory", lambda: 30 * GIB)
     assert _fit.free_before_load(0) == (30 * GIB - _unified_memory.HEADROOM, 40 * GIB)
+
+
+@pytest.fixture
+def short_of_memory(monkeypatch):
+    """A job of EIGHT_B on CUDA GPU 0 that does not fit: on a discrete GPU, 6 GiB free of 24 reported by CUDA; on a
+    GPU that shares the system's memory, MemAvailable 8 GiB. The plan reads no swap: a discrete GPU swaps through
+    CUDA managed memory, and a GB10 cannot swap. install() of CUDA managed memory is recorded, not made."""
+    import types
+
+    import torch
+
+    from meepsquared import _checkpointing, _managed, _unified_memory
+
+    installed = []
+    state = types.SimpleNamespace(shared=False, installed=installed)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=0: (6 * GIB, 24 * GIB))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: types.SimpleNamespace(total_memory=128 * GIB))
+    monkeypatch.setattr(_unified_memory, "shares_system_memory", lambda device=0: state.shared)
+    monkeypatch.setattr(_unified_memory, "available_memory", lambda: 8 * GIB)
+    monkeypatch.setattr(_checkpointing, "margin", lambda device, free, total: GIB)
+    monkeypatch.setattr(_fit, "model_shape", lambda name, targets, trust_remote_code=False: EIGHT_B)
+    monkeypatch.setattr(_managed, "install", lambda: installed.append(True))
+    return state
+
+
+def job(swap=None):
+    import meepsquared as m2
+
+    return TrainingJob(model="org/model", data="d", recipe=m2.Recipe(max_length=1024), overrides=m2.Overrides(swap=swap))
+
+
+def fit_line(a_job):
+    return next(d for d in a_job._fit_decisions(a_job._fitting()) if d.name == "fit")
+
+
+def test_a_job_that_does_not_fit_says_it_would_swap_and_loads_nothing(short_of_memory):
+    a_job = job()
+    fit = a_job._fitting()
+    assert (fit.fits, fit.swap, fit.free) == (False, None, 6 * GIB)
+    assert "It does not fit: it would swap" in fit_line(a_job).text
+    assert short_of_memory.installed == []
+
+
+def test_the_person_s_choice_to_swap_trains_in_cuda_managed_memory(short_of_memory):
+    a_job = job(swap=True)
+    fit = a_job._fitting()
+    assert not fit.fits and fit.swap.startswith("CUDA managed memory")
+    assert short_of_memory.installed == [True]
+    assert "The person chose to swap: CUDA managed memory" in fit_line(a_job).text
+
+
+def test_on_a_gb10_a_job_that_does_not_fit_cannot_swap(short_of_memory):
+    # The GPU's allocations are pinned memory, which never goes to swap
+    from meepsquared import _unified_memory
+
+    short_of_memory.shared = True
+    fit = job()._fitting()
+    assert not fit.fits and fit.free == 8 * GIB - _unified_memory.HEADROOM
+    with pytest.raises(RuntimeError, match="pinned"):
+        job(swap=True)._fitting()
+    assert short_of_memory.installed == []
