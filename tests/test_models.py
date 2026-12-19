@@ -183,3 +183,24 @@ def test_pad_token_is_a_padding_token_of_the_vocabulary_else_eos(tokenizer):
     assert pad_token_for(bare) == "<pad>"  # still in the vocabulary, as Llama 3.1's <|finetune_right_pad_id|>
     bare.add_special_tokens({"additional_special_tokens": ["<|finetune_right_pad_id|>"]})
     assert "pad" in pad_token_for(bare)
+
+
+def test_a_model_loads_without_kernels_from_the_hub(tmp_path, monkeypatch):
+    # Transformers fetches kernels from the Hugging Face Hub as it loads unless use_kernels is False
+    import transformers
+
+    LlamaConfig(hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+                num_key_value_heads=2, vocab_size=64).save_pretrained(tmp_path)
+    asked = {}
+
+    class Stop(Exception):
+        pass
+
+    def from_pretrained(name, **kwargs):
+        asked.update(kwargs)
+        raise Stop
+
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", from_pretrained)
+    with pytest.raises(Stop):
+        MeepLanguageModel.from_pretrained(str(tmp_path), device_map="cpu")
+    assert asked["use_kernels"] is False

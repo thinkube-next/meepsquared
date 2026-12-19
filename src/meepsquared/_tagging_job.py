@@ -268,7 +268,8 @@ def prepare(job):
     config = AutoConfig.from_pretrained(job.model)
     if config.model_type in _tagging.BOTTLENECK_TYPES:
         load_args["add_pooling_layer"] = False
-    encoder = AutoModel.from_pretrained(job.model, config=config, **load_args)
+    # use_kernels=False: no kernels fetched from the Hugging Face Hub as the model loads (see models.py)
+    encoder = AutoModel.from_pretrained(job.model, config=config, use_kernels=False, **load_args)
     if cuda:
         encoder.to(f"cuda:{local_rank}")
     device = next(encoder.parameters()).device

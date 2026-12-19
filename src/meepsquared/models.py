@@ -413,9 +413,12 @@ class MeepLanguageModel:
         check_flash_attention_heads(model_config, attn_implementation)
         attention = attention_by_part(model_config, attn_implementation)
         with loading:
+            # use_kernels=False: Transformers otherwise fetches kernels from the Hugging Face Hub as it loads, when
+            # the package kernels is installed; Meep²'s kernels (Liger, FLA) are its own dependencies, installed
+            # with it, so a training runs the code it was installed with, without the network
             model = AutoModelForCausalLM.from_pretrained(
                 model_name, dtype=dtype, attn_implementation=attention, quantization_config=quantization,
-                device_map=device_map, **hub, **kwargs,
+                device_map=device_map, use_kernels=False, **hub, **kwargs,
             )
         nf4_experts = None
         if nf4_stacks is not None:

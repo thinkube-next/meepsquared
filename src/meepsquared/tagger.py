@@ -41,7 +41,8 @@ class MeepTagger:
         load_args = {"dtype": torch.bfloat16 if device.startswith("cuda") else torch.float32}
         if model_config.model_type in _tagging.BOTTLENECK_TYPES:
             load_args["add_pooling_layer"] = False
-        loaded = AutoModel.from_pretrained(name, config=model_config, **load_args).to(device)
+        # use_kernels=False: no kernels fetched from the Hugging Face Hub as the model loads (see models.py)
+        loaded = AutoModel.from_pretrained(name, config=model_config, use_kernels=False, **load_args).to(device)
         tagger, config = _tagging.load(path, loaded, device)
         tagger.eval()
         return cls(tagger, AutoTokenizer.from_pretrained(path), config)
