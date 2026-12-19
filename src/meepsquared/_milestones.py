@@ -121,7 +121,7 @@ def rows(data) -> list:
             raise ValueError(f"milestone_eval row {i}: 'messages' must be a list of turns with a role and a content")
         if messages[-1]["role"] == "assistant":
             raise ValueError(f"milestone_eval row {i}: the messages end with an answer; the model writes it")
-        if not isinstance(row.get("reference"), str) or not row["reference"]:
+        if not isinstance(row.get("reference"), str) or not row["reference"].strip():
             raise ValueError(f"milestone_eval row {i}: 'reference' must be the expected answer, a text")
         for name in ("group", "source"):
             if row.get(name) is not None and not isinstance(row[name], str):
@@ -131,12 +131,14 @@ def rows(data) -> list:
 
 def prompt(tokenizer, row: dict) -> str:
     """The text the training reads before an answer: the conversation rendered with the reference as the answer,
-    cut where the reference begins."""
-    rendered = tokenizer.apply_chat_template(row["messages"] + [{"role": "assistant", "content": row["reference"]}],
+    cut where the reference begins. The reference is rendered without its leading and trailing whitespace, which
+    some chat templates trim from an answer."""
+    answer = row["reference"].strip()
+    rendered = tokenizer.apply_chat_template(row["messages"] + [{"role": "assistant", "content": answer}],
                                              tokenize=False)
-    at = rendered.rfind(row["reference"])
+    at = rendered.rfind(answer)
     if at < 0:
-        raise ValueError(f"the chat template does not write the reference as it is ({row['reference'][:80]!r}); "
+        raise ValueError(f"the chat template does not write the reference as it is ({answer[:80]!r}); "
                          "the prompt before an answer cannot be found")
     return rendered[:at]
 

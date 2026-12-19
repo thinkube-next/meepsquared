@@ -83,11 +83,19 @@ def test_the_prompt_is_what_the_training_reads_before_an_answer(chat_tokenizer):
     assert _milestones.budget(tokenizer, ROWS[1]) == 2 * 1 + _milestones.NEW_MARGIN
 
 
+def test_the_prompt_is_found_when_the_template_trims_the_answer(chat_tokenizer):
+    trimming = CHATML.replace("{{ m['content'] }}", "{{ m['content'] | trim }}")
+    tokenizer = chat_tokenizer(trimming)
+    row = {"messages": [{"role": "user", "content": "the hare runs"}], "reference": "\n the hare runs fast\n\n"}
+    assert _milestones.prompt(tokenizer, row) == "<|im_start|>user\nthe hare runs<|im_end|>\n<|im_start|>assistant\n"
+
+
 @pytest.mark.parametrize("row,error", [
     ({"messages": [], "reference": "the hare"}, "'messages' must be a list"),
     ({"messages": [{"role": "user", "content": "the"}, {"role": "assistant", "content": "hare"}],
       "reference": "the hare"}, "end with an answer"),
     ({"messages": [{"role": "user", "content": "the"}]}, "'reference' must be"),
+    ({"messages": [{"role": "user", "content": "the"}], "reference": " \n"}, "'reference' must be"),
     ({"messages": [{"role": "user", "content": "the"}], "reference": "hare", "group": 3}, "'group' must be"),
 ])
 def test_rows_that_cannot_be_answered_are_refused(row, error):
