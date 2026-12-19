@@ -25,6 +25,7 @@ and the command `meepsquared train job.yaml` (see meepsquared.cli).
 
 import contextlib
 import dataclasses
+import gc
 import importlib
 import importlib.util
 import math
@@ -2003,7 +2004,9 @@ class TrainingJob:
                     # cap for the GPU work that fills the memory is set from what the machine has left now
                     cap = _unified_memory.recap_allocator(device.index or 0)
                     model._meepsquared["allocator_cap"] = cap
-                    decisions[:] = [_recapped(d, cap) if d.name == "allocator_cap" else d for d in decisions]
+                    limited = _unified_memory.under_limit(device.index or 0)
+                    decisions[:] = [_recapped(d, cap, limited) if d.name == "allocator_cap" else d
+                                    for d in decisions]
                 measured[batch] = _measure(peft_model, batch)
             return measured[batch]
 
@@ -2627,6 +2630,7 @@ def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: i
     # while the steps are timed, so that a step over it fails here (meepsquared._mps)
     held_to_budget = device.type == "mps" and budget is not None and _mps.CAP["bytes"] is not None
     for attempt in range(TIMING_ATTEMPTS):
+        ran_out = False
         try:
             if held_to_budget:
                 _mps.limit(budget)
@@ -2651,10 +2655,16 @@ def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: i
         except (torch.OutOfMemoryError, RuntimeError) as error:
             if not _mps.out_of_memory(error):
                 raise
-            _checkpointing.empty_cache()
+            ran_out = True
             found = f"the timed steps ran out of memory on {shape.text()}"
             failed = layout.whole
             whole = (failed + (fitting[0] if fitting is not None else layer_count) + 1) // 2
+        if ran_out:
+            # The error's traceback held the failed step's frames, and with them its activations; outside the except
+            # block it is gone, but frames in a reference cycle wait for the garbage collector: they are collected
+            # before the cache is emptied, or the next timing starts with the failed step's memory still held
+            gc.collect()
+            _checkpointing.empty_cache()
         if layout_given:
             raise RuntimeError(f"{found}, with the layout given by hand ({layout.text(layer_count)}); checkpoint more "
                                "layers, lower the micro-batch or recipe.max_length, or use method='qlora'")
@@ -2679,13 +2689,17 @@ def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: i
     return timing, layout, corrected
 
 
-def _recapped(decision: Decision, cap: int) -> Decision:
-    """The plan's allocator cap line after the cap was set again when the measurement started."""
+def _recapped(decision: Decision, cap: int, limited: bool) -> Decision:
+    """The plan's allocator cap line after the cap was set again when the measurement started. limited: whether a
+    HAMi limit bounds the cap too (meepsquared._unified_memory.under_limit)."""
+    reason = ("what this process holds plus the system's available memory less 12 GiB, set when the measurement "
+              "starts, after the data is tokenized: 4 GiB for the page cache and the machine's daemons, 8 GiB for what "
+              "grows after it in the job and on the machine")
+    if limited:
+        reason += ("; at most what PyTorch holds plus what the job's GPU memory limit leaves free, less 1 GiB for the "
+                   "memory outside PyTorch's allocator, which the limit counts too")
     return dataclasses.replace(decision, value=cap, text=f"{cap / 2**30:.1f} GiB",
-                               reason="what this process holds plus the system's available memory less 12 GiB, set "
-                                      "when the measurement starts, after the data is tokenized: 4 GiB for the page "
-                                      "cache and the machine's daemons, 8 GiB for what grows after it in the job and "
-                                      "on the machine; an overflow is this process's error, not the machine's")
+                               reason=reason + "; an overflow is this process's error, not the machine's")
 
 
 def _measure(model, shape) -> tuple[int, int, int, int]:

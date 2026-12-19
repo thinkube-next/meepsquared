@@ -388,7 +388,8 @@ def prepare(job):
             break
         if not measured and shared:
             cap = _unified_memory.recap_allocator(local_rank)
-            decisions[:] = [_recapped(d, cap) if d.name == "allocator_cap" else d for d in decisions]
+            decisions[:] = [_recapped(d, cap, _unified_memory.under_limit(local_rank))
+                            if d.name == "allocator_cap" else d for d in decisions]
         every, per_layer, free, total = measured[accumulation] = _measure(tagger, shape)
         margin = _checkpointing.margin(device, free, total)
         if _checkpointing.fits(free - trained_bytes, margin, every, per_layer):
