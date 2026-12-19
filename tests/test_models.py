@@ -202,5 +202,5 @@ def test_a_model_loads_without_kernels_from_the_hub(tmp_path, monkeypatch):
 
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", from_pretrained)
     with pytest.raises(Stop):
-        MeepLanguageModel.from_pretrained(str(tmp_path), device_map="cpu")
+        MeepLanguageModel.from_pretrained(str(tmp_path), dtype=torch.float32, device_map="cpu")
     assert asked["use_kernels"] is False
