@@ -419,6 +419,9 @@ class Milestones(TrainerCallback):
             # The milestone runs after the step's end; its time is not the steps'
             self.report.evaluating += time.perf_counter() - began
         if record.get("scores"):
+            # Logging resets the step's own log, which the trainer writes after this callback: it is kept
+            logs_the_step = control.should_log
             self.trainer.log({f"milestone/{group}/{metric}": value
                               for group, figures in record["scores"].items() for metric, value in figures.items()})
+            self.trainer.control.should_log = logs_the_step
         self._report(state)
