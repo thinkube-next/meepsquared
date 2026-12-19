@@ -97,9 +97,10 @@ def test_meminfo_reads_bytes():
 
 
 def test_the_gb10_refuses_swap(monkeypatch):
-    from meepsquared import _unified_memory
+    from meepsquared import _managed
 
-    monkeypatch.setattr(_unified_memory, "shares_system_memory", lambda device=0: True)
+    monkeypatch.setattr(_managed, "integrated", lambda device: True)
+    monkeypatch.setattr(_managed, "install", lambda: pytest.fail("a GB10 gets no managed memory"))
     with pytest.raises(RuntimeError, match="pinned"):
         _fit.swap_way(0)
 
@@ -133,15 +134,25 @@ def short_of_memory(monkeypatch):
     from meepsquared import _checkpointing, _managed, _unified_memory
 
     installed = []
-    state = types.SimpleNamespace(shared=False, installed=installed)
+    state = types.SimpleNamespace(shared=False, installed=installed, events=[])
+
+    def mem_get_info(device=0):
+        state.events.append("free memory read")
+        return 6 * GIB, 24 * GIB
+
+    def install():
+        installed.append(True)
+        state.events.append("installed")
+
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=0: (6 * GIB, 24 * GIB))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", mem_get_info)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: types.SimpleNamespace(total_memory=128 * GIB))
     monkeypatch.setattr(_unified_memory, "shares_system_memory", lambda device=0: state.shared)
     monkeypatch.setattr(_unified_memory, "available_memory", lambda: 8 * GIB)
     monkeypatch.setattr(_checkpointing, "margin", lambda device, free, total: GIB)
     monkeypatch.setattr(_fit, "model_shape", lambda name, targets, trust_remote_code=False: EIGHT_B)
-    monkeypatch.setattr(_managed, "install", lambda: installed.append(True))
+    monkeypatch.setattr(_managed, "install", install)
+    monkeypatch.setattr(_managed, "integrated", lambda device: state.shared)
     return state
 
 
@@ -167,7 +178,8 @@ def test_the_person_s_choice_to_swap_trains_in_cuda_managed_memory(short_of_memo
     a_job = job(swap=True)
     fit = a_job._fitting()
     assert not fit.fits and fit.swap.startswith("CUDA managed memory")
-    assert short_of_memory.installed == [True]
+    # PyTorch takes another allocator only before its first use of the GPU, which reading the free memory is
+    assert short_of_memory.events == ["installed", "free memory read"]
     assert "The person chose to swap: CUDA managed memory" in fit_line(a_job).text
 
 
