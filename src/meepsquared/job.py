@@ -1246,6 +1246,9 @@ class TrainingJob:
                                                                          f"before the load: {why}", length_given)
             return self._fit
         index = int(os.environ.get("LOCAL_RANK", 0))
+        # The person's choice to swap is set up first: PyTorch takes another allocator only before its first use of
+        # the GPU, and reading the free memory is one
+        way = _fit.swap_way(index) if overrides.swap else None
         free, total = _fit.free_before_load(index)
         if overrides.vllm:
             free -= int(_default_grpo("vllm_gpu_memory_utilization") * total)
@@ -1258,8 +1261,8 @@ class TrainingJob:
                           recipe.rank if recipe.rank is not None else RANK,
                           _checkpointing.optimizer_state_bytes(optimizer), liger=overrides.liger is not False,
                           may_cut=self.task == "sft", methods=methods)
-        if not fit.fits and overrides.swap:
-            fit = dataclasses.replace(fit, swap=_fit.swap_way(index))
+        if way is not None:
+            fit = dataclasses.replace(fit, swap=way)
         self._fit = fit
         return fit
 

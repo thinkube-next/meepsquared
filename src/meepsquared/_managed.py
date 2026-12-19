@@ -9,7 +9,7 @@ training that does not fit trains, many times slower. PyTorch takes an allocator
 (torch.cuda.memory.CUDAPluggableAllocator); this module builds a small one with the machine's C compiler, which
 Triton needs as well, and gives it the addresses of cudaMallocManaged and cudaFree of the CUDA runtime PyTorch has
 loaded, so that it links to no CUDA library of its own. It must be installed before PyTorch's first allocation on
-the GPU.
+the GPU: any use of the GPU through PyTorch initializes its allocator, and PyTorch then refuses another one.
 """
 
 import ctypes
@@ -69,12 +69,33 @@ def _cuda_runtime() -> str:
     raise RuntimeError("swap: this process has not loaded the CUDA runtime (libcudart); PyTorch loads it with CUDA")
 
 
+# cudaDevAttrIntegrated: the GPU shares the system's memory
+INTEGRATED = 18
+
+
+def _runtime() -> ctypes.CDLL:
+    """The CUDA runtime PyTorch loaded when it was imported."""
+    import torch  # noqa: F401  (loads the CUDA runtime it links to)
+
+    return ctypes.CDLL(_cuda_runtime())
+
+
+def integrated(device: int) -> bool:
+    """Whether the GPU shares the system's memory, asked of the CUDA runtime, so that PyTorch's allocator is not
+    initialized."""
+    value = ctypes.c_int()
+    code = _runtime().cudaDeviceGetAttribute(ctypes.byref(value), INTEGRATED, device)
+    if code != 0:
+        raise RuntimeError(f"the CUDA runtime did not say whether GPU {device} shares the system's memory: error "
+                           f"{code}")
+    return bool(value.value)
+
+
 def install() -> None:
-    """Make PyTorch allocate CUDA managed memory in this process; before its first allocation on the GPU."""
+    """Make PyTorch allocate CUDA managed memory in this process; before its first use of the GPU."""
     import torch
 
-    torch.cuda.init()
-    runtime = ctypes.CDLL(_cuda_runtime())
+    runtime = _runtime()
     library = _library()
     shim = ctypes.CDLL(str(library))
     shim.meep_managed_set(ctypes.cast(runtime.cudaMallocManaged, ctypes.c_void_p),
