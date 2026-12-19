@@ -24,12 +24,25 @@ container limited to 4 GiB allocates 8 GiB with PyTorch and its cgroup counts
 the Thinkube Scheduler puts into a job that shares a GPU, reports its limit as
 the GPU's total memory. So the cap is the system's available memory less the
 headroom, and never more than the GPU's total memory.
+
+HAMi-core counts against its limit all the GPU memory the job's processes
+hold: PyTorch's allocator, and what is outside it (the CUDA context, the
+libraries' handles and kernels). When the allocator asks for more than is
+left, HAMi-core refuses it. So under a HAMi limit, the cap is also at most
+what PyTorch holds plus what the limit leaves free, less LIMIT_HEADROOM for
+what grows outside the allocator. An overflow is then PyTorch's own
+OutOfMemoryError at its cap, before HAMi-core refuses anything.
 """
 
 import contextlib
 import os
 
 HEADROOM = 4 * 2**30
+# HAMi-core's variable for a job's GPU memory limit: CUDA_DEVICE_MEMORY_LIMIT, or CUDA_DEVICE_MEMORY_LIMIT_<index>
+LIMIT_VARIABLE = "CUDA_DEVICE_MEMORY_LIMIT"
+# Under a HAMi limit, kept free for what the process's memory outside the allocator grows by after the cap is set:
+# the kernels and the library handles the first steps load
+LIMIT_HEADROOM = 1 * 2**30
 
 
 def shares_system_memory(device: int = 0) -> bool:
@@ -60,6 +73,21 @@ def allocator_cap(available: int, total: int) -> int:
     return cap
 
 
+def under_limit(device: int = 0) -> bool:
+    """Whether HAMi-core limits this job's memory on the GPU: it sets LIMIT_VARIABLE, for every GPU or for this one."""
+    return LIMIT_VARIABLE in os.environ or f"{LIMIT_VARIABLE}_{device}" in os.environ
+
+
+def limited_cap(held: int, free: int) -> int:
+    """The bytes PyTorch may allocate under a HAMi limit: what its allocator holds (`held`) plus what the limit leaves
+    free (`free`, CUDA's free memory, which HAMi-core reports within the limit), less LIMIT_HEADROOM."""
+    if free <= LIMIT_HEADROOM:
+        raise RuntimeError(f"the GPU's memory limit leaves {free / 2**30:.2f} GiB free beside the "
+                           f"{held / 2**30:.2f} GiB PyTorch holds, not more than the {LIMIT_HEADROOM / 2**30:.0f} GiB "
+                           "kept for the memory outside PyTorch's allocator; give the job a larger GPU memory limit")
+    return held + free - LIMIT_HEADROOM
+
+
 def recap_allocator(device: int = 0) -> int:
     """Cap PyTorch's allocator again, at what this process holds now plus what the system has available less the
     headroom: after something in the process has taken memory outside the allocator (a shared vLLM, the tokenized
@@ -73,6 +101,9 @@ def recap_allocator(device: int = 0) -> int:
     # Three times the headroom: 4 GiB for the page cache and the daemons, 8 GiB for what grows after this cap, the
     # training's own host memory (its loader's workers, its kernels' compilation) and the machine's other processes
     cap = min(held + allocator_cap(available_memory() - 2 * HEADROOM, total), total)
+    if under_limit(device):
+        free, _ = torch.cuda.mem_get_info(device)
+        cap = min(cap, limited_cap(held, free))
     torch.cuda.set_per_process_memory_fraction(cap / total, device)
     return cap
 
@@ -83,6 +114,9 @@ def cap_allocator(device: int = 0) -> int:
 
     total = torch.cuda.get_device_properties(device).total_memory
     cap = min(allocator_cap(available_memory(), total), total)
+    if under_limit(device):
+        free, _ = torch.cuda.mem_get_info(device)
+        cap = min(cap, limited_cap(torch.cuda.memory_reserved(device), free))
     torch.cuda.set_per_process_memory_fraction(cap / total, device)
     return cap
 

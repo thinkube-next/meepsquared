@@ -3,6 +3,9 @@
 
 """The plan counts the trainable parameters' memory, and checks the timed steps' real peak against the budget."""
 
+import gc
+import sys
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -46,6 +49,8 @@ def checked(monkeypatch, tiny_model, peaks, layout, given=False, per_layer=GIB):
         peak = peaks.pop(0)
         if peak == "oom":
             raise torch.OutOfMemoryError("out of memory")
+        if callable(peak):
+            return peak()
         return timing(peak)
 
     monkeypatch.setattr(_sessions, "time_steps", fake_time_steps)
@@ -105,3 +110,36 @@ def test_steps_that_never_fit_stop_with_the_figures(monkeypatch, tiny_model):
 def test_a_layout_given_by_hand_is_not_changed(monkeypatch, tiny_model):
     with pytest.raises(RuntimeError, match="given by hand"):
         checked(monkeypatch, tiny_model, [12 * GIB], _checkpointing.Recompute(1, 0), given=True)
+
+
+class Activations:
+    """Stands for a failed step's activations."""
+
+
+def test_a_step_that_ran_out_of_memory_is_released_before_the_next_timing(monkeypatch, tiny_model):
+    # The failed step's frame is in a reference cycle, as a library's frames can be: only the garbage collector frees
+    # it, and the automatic one is off, so the search's own collection is what frees it
+    held = []
+
+    def ran_out():
+        activations = Activations()
+        held.append(weakref.ref(activations))
+        cycle = {"frame": sys._getframe()}
+        raise torch.OutOfMemoryError("out of memory")
+
+    released = []
+
+    def fits():
+        released.append(held[0]() is None)
+        return timing(7 * GIB)
+
+    emptied = []
+    monkeypatch.setattr(_checkpointing, "empty_cache", lambda: emptied.append(held[0]() is None))
+    gc.disable()
+    try:
+        (result, layout, corrected), timed, layers = checked(
+            monkeypatch, tiny_model, [ran_out, fits], _checkpointing.Recompute(0, 0))
+    finally:
+        gc.enable()
+    assert "ran out of memory" in corrected and layout == _checkpointing.Recompute(1, 0)
+    assert released == [True] and emptied == [True]
