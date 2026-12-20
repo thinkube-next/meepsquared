@@ -311,8 +311,18 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
 
 
 def patch_trainers() -> None:
+    """SFTTrainer now, GRPOTrainer once TRL imports it: its module imports bitsandbytes, which initializes CUDA
+    (meepsquared._imports)."""
     import trl
+
+    from meepsquared import _imports
 
     trl_1 = int(trl.__version__.split(".")[0]) >= 1
     _patch(trl.SFTTrainer, trl.SFTConfig, "sft", trl_1)
-    _patch(trl.GRPOTrainer, trl.GRPOConfig, "grpo", trl_1)
+
+    def patch_grpo(module) -> None:
+        from trl.trainer.grpo_config import GRPOConfig
+
+        _patch(module.GRPOTrainer, GRPOConfig, "grpo", trl_1)
+
+    _imports.when_imported("trl.trainer.grpo_trainer", patch_grpo)
