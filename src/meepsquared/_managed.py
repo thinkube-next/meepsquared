@@ -10,7 +10,8 @@ training that does not fit trains, many times slower. PyTorch takes an allocator
 Triton needs as well, and gives it the addresses of cudaMallocManaged and cudaFree of the CUDA runtime PyTorch has
 loaded, so that it links to no CUDA library of its own. PyTorch keeps no memory statistics for such an allocator,
 which Transformers' model load and Meep²'s measurements read: the allocator counts the bytes it holds and their
-peak, and torch.cuda's statistics read those counts (one GPU a process, as Meep² trains). It must be installed
+peak, and torch.cuda's statistics read those counts (one GPU a process, as Meep² trains); nor its cap, which is
+none. It must be installed
 before PyTorch's first allocation on the GPU: any use of the GPU through PyTorch initializes its allocator, and
 PyTorch then refuses another one.
 """
@@ -133,6 +134,13 @@ def install() -> None:
     for module in (torch.cuda, torch.cuda.memory):
         module.memory_stats = stats
         module.reset_peak_memory_stats = reset_peak
+        module.get_per_process_memory_fraction = uncapped
+
+
+def uncapped(device=None) -> float:
+    """torch.cuda.get_per_process_memory_fraction, which PyTorch does not answer for a pluggable allocator: the
+    managed allocator takes no cap, and 1.0 is PyTorch's fraction for an allocator without one."""
+    return 1.0
 
 
 def counted(shim) -> tuple:

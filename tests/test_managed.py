@@ -72,3 +72,11 @@ def test_torch_cuda_reads_the_counts_once_installed(shim, monkeypatch):
     assert torch.cuda.max_memory_allocated(0) == 300 and torch.cuda.max_memory_reserved(0) == 300
     torch.cuda.reset_peak_memory_stats(0)
     assert torch.cuda.max_memory_allocated(0) == 300
+
+
+def test_meep_squared_finds_no_cap_on_the_managed_allocator(monkeypatch):
+    from meepsquared import _checkpointing
+
+    for module in (torch.cuda, torch.cuda.memory):
+        monkeypatch.setattr(module, "get_per_process_memory_fraction", _managed.uncapped)
+    assert _checkpointing.allocator_cap_bytes(torch.device("cuda", 0)) is None
