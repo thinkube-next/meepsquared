@@ -134,11 +134,15 @@ def patch_flashinfer_library_lookup() -> None:
 
 
 def patch_vllm_generation() -> None:
+    """The flashinfer lookup now; TRL's vLLM generation once it is imported, as it imports bitsandbytes, which
+    initializes CUDA (meepsquared._imports)."""
+    from meepsquared import _imports
+
     patch_flashinfer_library_lookup()
-    try:
-        from trl.generation.vllm_generation import VLLMGeneration
-    except ImportError:
-        return
+    _imports.when_imported("trl.generation.vllm_generation", lambda module: _patch_generation(module.VLLMGeneration))
+
+
+def _patch_generation(VLLMGeneration) -> None:
     fix = VLLMGeneration._fix_param_name_to_vllm
     if getattr(fix, _PATCHED, False):
         return
