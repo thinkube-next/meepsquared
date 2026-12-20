@@ -8,8 +8,11 @@ lacks stay in the host's memory and move over PCIe as they are used, and the hos
 training that does not fit trains, many times slower. PyTorch takes an allocator from a shared library
 (torch.cuda.memory.CUDAPluggableAllocator); this module builds a small one with the machine's C compiler, which
 Triton needs as well, and gives it the addresses of cudaMallocManaged and cudaFree of the CUDA runtime PyTorch has
-loaded, so that it links to no CUDA library of its own. It must be installed before PyTorch's first allocation on
-the GPU: any use of the GPU through PyTorch initializes its allocator, and PyTorch then refuses another one.
+loaded, so that it links to no CUDA library of its own. PyTorch keeps no memory statistics for such an allocator,
+which Transformers' model load and Meep²'s measurements read: the allocator counts the bytes it holds and their
+peak, and torch.cuda's statistics read those counts (one GPU a process, as Meep² trains). It must be installed
+before PyTorch's first allocation on the GPU: any use of the GPU through PyTorch initializes its allocator, and
+PyTorch then refuses another one.
 """
 
 import ctypes
@@ -20,18 +23,42 @@ from pathlib import Path
 
 SOURCE = r"""
 #include <stddef.h>
+#include <pthread.h>
 typedef int (*malloc_managed_t)(void **, size_t, unsigned int);
 typedef int (*free_t)(void *);
 static malloc_managed_t malloc_managed;
 static free_t cuda_free;
+static size_t held, peak;
+static pthread_mutex_t counts = PTHREAD_MUTEX_INITIALIZER;
 void meep_managed_set(void *m, void *f) { malloc_managed = (malloc_managed_t)m; cuda_free = (free_t)f; }
 /* cudaMemAttachGlobal: the memory may be used from any stream */
 void *meep_managed_alloc(size_t size, int device, void *stream) {
     void *p = NULL;
     if (malloc_managed(&p, size, 1) != 0) return NULL;
+    pthread_mutex_lock(&counts);
+    held += size;
+    if (held > peak) peak = held;
+    pthread_mutex_unlock(&counts);
     return p;
 }
-void meep_managed_free(void *p, size_t size, int device, void *stream) { cuda_free(p); }
+void meep_managed_free(void *p, size_t size, int device, void *stream) {
+    cuda_free(p);
+    pthread_mutex_lock(&counts);
+    held -= size;
+    pthread_mutex_unlock(&counts);
+}
+/* the bytes held, and their peak since the last reset */
+void meep_managed_counts(size_t *out) {
+    pthread_mutex_lock(&counts);
+    out[0] = held;
+    out[1] = peak;
+    pthread_mutex_unlock(&counts);
+}
+void meep_managed_reset_peak(void) {
+    pthread_mutex_lock(&counts);
+    peak = held;
+    pthread_mutex_unlock(&counts);
+}
 """
 
 
@@ -102,3 +129,25 @@ def install() -> None:
                           ctypes.cast(runtime.cudaFree, ctypes.c_void_p))
     allocator = torch.cuda.memory.CUDAPluggableAllocator(str(library), "meep_managed_alloc", "meep_managed_free")
     torch.cuda.memory.change_current_allocator(allocator)
+    stats, reset_peak = counted(shim)
+    for module in (torch.cuda, torch.cuda.memory):
+        module.memory_stats = stats
+        module.reset_peak_memory_stats = reset_peak
+
+
+def counted(shim) -> tuple:
+    """torch.cuda.memory_stats and reset_peak_memory_stats read from the allocator's counts. The allocator caches
+    nothing, so what it holds is both allocated and reserved; torch.cuda.memory_allocated, memory_reserved and their
+    peaks read these keys."""
+
+    def stats(device=None) -> dict:
+        counts = (ctypes.c_size_t * 2)()
+        shim.meep_managed_counts(counts)
+        held, peak = counts[0], counts[1]
+        return {f"{kind}_bytes.all.{which}": value for kind in ("allocated", "reserved", "active")
+                for which, value in (("current", held), ("peak", peak))} | {"num_alloc_retries": 0, "num_ooms": 0}
+
+    def reset_peak(device=None) -> None:
+        shim.meep_managed_reset_peak()
+
+    return stats, reset_peak
