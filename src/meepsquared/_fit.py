@@ -213,14 +213,19 @@ GB10_REFUSAL = ("this GPU cannot swap a training: it shares the system's memory,
                 "memory, which the kernel never moves to swap (NVIDIA, DGX Spark Porting Guide, CUDA)")
 
 
+# The plan's allocator line for a training the person chose to swap
+MANAGED_ALLOCATOR = "CUDA managed memory (the person chose to swap)"
+
+
 def swap_way(device_index: int) -> str:
     """Set up swap for a training the person chose to swap, and say how it swaps on this GPU; raises where it cannot.
     Called before PyTorch's first use of the GPU, which initializes its allocator: the GPU is asked of the CUDA
     runtime itself."""
-    from meepsquared import _managed
+    from meepsquared import _allocator, _managed
 
     if _managed.integrated(device_index):
         raise RuntimeError(GB10_REFUSAL)
     _managed.install()
+    _allocator.DECISION = MANAGED_ALLOCATOR
     return ("CUDA managed memory: what the GPU lacks stays in the host's memory and moves over PCIe as it is used; "
             "one row a micro-batch, every layer recomputed")

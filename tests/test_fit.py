@@ -105,6 +105,16 @@ def test_the_gb10_refuses_swap(monkeypatch):
         _fit.swap_way(0)
 
 
+def test_the_plan_names_the_managed_allocator_of_a_swap(monkeypatch):
+    from meepsquared import _allocator, _managed
+
+    monkeypatch.setattr(_managed, "integrated", lambda device: False)
+    monkeypatch.setattr(_managed, "install", lambda: None)
+    monkeypatch.setattr(_allocator, "DECISION", "expandable segments")
+    _fit.swap_way(0)
+    assert _allocator.DECISION == _fit.MANAGED_ALLOCATOR
+
+
 def test_the_free_memory_on_a_gb10_is_no_more_than_the_gpus_total(monkeypatch):
     # A job that shares the GPU: HAMi-core reports its share, 40 GiB, as the GPU's total memory, while the system
     # has 100 GiB available
