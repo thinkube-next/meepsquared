@@ -208,10 +208,10 @@ The model returned has `save_pretrained_merged(directory, tokenizer=None, save_m
 |===
 | Argument | Default | Meaning
 
-| `finetune_language_layers` | `True` | `False` with no `target_modules` leaves nothing to train, and is refused.
+| `finetune_language_layers` | `True` | `False` trains the vision layers alone; without `finetune_vision_layers` or `target_modules` it leaves nothing to train, and is refused.
 | `finetune_attention_modules` | `True` | `q_proj`, `k_proj`, `v_proj`, `o_proj`.
 | `finetune_mlp_modules` | `True` | `gate_proj`, `up_proj`, `down_proj`.
-| `finetune_vision_layers` | `False` | `True` is refused: the vision layers stay frozen.
+| `finetune_vision_layers` | `False` | `True` trains the attention and MLP of the vision blocks too, on a model loaded with `MeepVisionModel`.
 |===
 
 == MeepVisionModel
