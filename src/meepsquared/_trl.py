@@ -108,7 +108,7 @@ def example_lengths(dataset) -> list:
     return pc.list_value_length(dataset.data.column("input_ids")).to_pylist()
 
 
-def measured_shape(trainer, kind: str, max_length: int) -> tuple:
+def measured_shape(trainer, kind: str, max_length: int, lengths=None) -> tuple:
     """(shape, text): the batch auto mode measures for a trainer of the caller's own, and its name for the line
     printed.
 
@@ -122,14 +122,17 @@ def measured_shape(trainer, kind: str, max_length: int) -> tuple:
     to max_length there, TRL 1.x leaves them to the collator (CutToLength), so
     the lengths are cut here. A streamed dataset gives no lengths, and GRPO's
     sequences are prompts plus generated completions: both are measured at
-    their bound, the micro-batch by max_length.
+    their bound, the micro-batch by max_length. `lengths` are given for data
+    with images, which TRL tokenizes as it trains (see meepsquared._vision).
     """
     from datasets import Dataset
 
     args = trainer.args
     micro = args.per_device_train_batch_size
     if kind == "sft" and isinstance(trainer.train_dataset, Dataset):
-        shape = _checkpointing.longest_examples(example_lengths(trainer.train_dataset), micro, max_length,
+        if lengths is None:
+            lengths = example_lengths(trainer.train_dataset)
+        shape = _checkpointing.longest_examples(lengths, micro, max_length,
                                                 bool(args.padding_free), args.pad_to_multiple_of)
         count = len(shape.lengths) if shape.lengths is not None else shape.rows
         return shape, (f"the data's {count} longest examples, {shape.text()}: the bound, as the trainer orders its "
@@ -172,6 +175,46 @@ def _fsdp_settings(args, given) -> None:
                          "the model is loaded in BF16")
 
 
+def _with_images(bound, info, kind: str) -> bool:
+    """Whether the trainer's data holds images; refused where meepsquared does not train on them."""
+    from datasets import Dataset
+
+    from meepsquared import _vision
+
+    data = bound.arguments.get("train_dataset")
+    columns = getattr(data, "column_names", None)
+    if not isinstance(columns, list) or _vision.image_column(columns) is None:
+        return False
+    if not info.get("vision"):
+        raise ValueError("the training data has images, and the model was loaded without its vision tower; load it "
+                         "with MeepVisionModel.from_pretrained")
+    if kind != "sft":
+        raise NotImplementedError("meepsquared trains on images with SFTTrainer, not GRPOTrainer")
+    if not isinstance(data, Dataset):
+        raise ValueError(f"data with images is a datasets.Dataset, whose examples are measured before the training, "
+                         f"not {type(data).__name__}")
+    return True
+
+
+def _image_lengths(trainer, longest: int) -> list:
+    """The token counts of the training data's examples, once every example, evaluation too, is found to fit."""
+    from datasets import Dataset
+
+    from meepsquared import _vision
+
+    def checked(data, name: str) -> list:
+        lengths = _vision.example_lengths(data, trainer.processing_class, trainer.chat_template)
+        _vision.check_lengths(lengths, longest, name)
+        return lengths
+
+    evaluation = trainer.eval_dataset
+    sets = evaluation if isinstance(evaluation, dict) else {"evaluation data": evaluation}
+    for name, data in sets.items():
+        if isinstance(data, Dataset) and _vision.image_column(data.column_names) is not None:
+            checked(data, name)
+    return checked(trainer.train_dataset, "training data")
+
+
 def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
     if getattr(trainer_cls.__init__, "_meepsquared", False):
         return
@@ -193,14 +236,20 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
         bound = signature.bind(*call_args, **call_kwargs)
         model, args = bound.arguments.get("model"), bound.arguments.get("args")
         info = getattr(model, "_meepsquared", None)
-        cut_to = None
+        cut_to, images, longest = None, False, None
         if info is not None:
             if args is None:
                 name = str(model.config._name_or_path).rstrip("/").split("/")[-1]
                 args = bound.arguments["args"] = config_cls(output_dir=f"{name}-{kind.upper()}")
             given = getattr(args, _GIVEN, set())
+            images = _with_images(bound, info, kind)
+            if images:
+                # An example with images is never cut (see meepsquared._vision): its length is checked instead
+                longest = args.max_length if "max_length" in given else None
+                longest = model.max_seq_length if longest is None else longest
+                args.max_length = None
             if kind == "sft" and "padding_free" not in given:
-                args.padding_free = info["padding_free"]
+                args.padding_free = info["padding_free"] and not images
             if (kind == "sft" and trl_1 and args.padding_free and not args.packing
                     and args.max_length is not None):
                 # Set by meepsquared or given in the config alike: TRL 1.x refuses the pair
@@ -275,6 +324,9 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
         trainer = bound.arguments["self"]
         if cut_to is not None:
             trainer.data_collator = CutToLength(trainer.data_collator, cut_to)
+        lengths = None
+        if images:
+            lengths = _image_lengths(trainer, longest)
         if info is not None and info.get("split"):
             from meepsquared import _split
 
@@ -294,7 +346,8 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
             # leaves selective recomputation out of the choice
             rope_kept = (args.use_liger_kernel and "liger_kernel_config" in given
                          and (args.liger_kernel_config or {}).get("rope") is not False)
-            shape, batch = measured_shape(trainer, kind, model.max_seq_length)
+            shape, batch = measured_shape(trainer, kind, longest if images else model.max_seq_length,
+                                          lengths)
             layout = _checkpointing.resolve_auto(
                 model, shape, compiled=getattr(model, "_meepsquared_compile_layers", False),
                 refused=ROPE_KEPT if rope_kept else None, batch=batch)

@@ -14,7 +14,8 @@ from typing import Any, Optional
 import torch
 
 from meepsquared import (_banner, _checkpointing, _compile, _fp8, _fused, _linear_attention, _liger, _moe, _mps,
-                    _nf4_experts, _nvfp4, _save, _selective, _shared_vllm, _split, _unified_memory, _varlen)
+                    _nf4_experts, _nvfp4, _save, _selective, _shared_vllm, _split, _unified_memory, _varlen,
+                    _vision)
 
 DEFAULT_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 ATTENTION_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj"]
@@ -159,7 +160,13 @@ def attention_by_part(config, attn_implementation: str):
     causal_lm = MODEL_FOR_CAUSAL_LM_MAPPING.get(type(config), None)
     if "text_config" not in parts or causal_lm is None or causal_lm.config_class is not type(config):
         return attn_implementation
-    return {**{name: None for name in parts}, "text_config": attn_implementation, "": attn_implementation}
+    return attention_of_parts(config, attn_implementation)
+
+
+def attention_of_parts(config, attn_implementation: str) -> dict:
+    """attn_implementation for the language model of a multimodal model, and Transformers' own choice for each tower."""
+    return {**{name: None for name in type(config).sub_configs}, "text_config": attn_implementation,
+            "": attn_implementation}
 
 
 def language_model_targets(model, target_modules):
@@ -296,9 +303,15 @@ class MeepLanguageModel:
         double_quant: bool = True,
         shared_vllm: Optional[dict] = None,
         experts_4bit: bool = True,
+        vision: bool = False,
         **kwargs,
     ):
         """The model and its tokenizer, ready for get_peft_model.
+
+        vision: the model with its vision tower, and its processor in place of
+            the tokenizer, to train on images with the tower frozen (see
+            meepsquared._vision). With load_in_4bit the tower stays in 16
+            bits. Not with load_in_fp8, load_in_nvfp4 or shared_vllm.
 
         dtype: bfloat16 where the GPU supports it, else float16, unless given.
         attn_implementation: Transformers' attention implementation. When not
@@ -367,7 +380,10 @@ class MeepLanguageModel:
             ok, why = _fp8.available()
             if not ok:
                 raise RuntimeError(f"load_in_fp8=True: {why}")
-        from transformers import AutoConfig, AutoModelForCausalLM
+        if vision and (load_in_fp8 or load_in_nvfp4 or shared_vllm is not None):
+            raise NotImplementedError("vision=True trains 16-bit or 4-bit weights: images are not tested with "
+                                      "load_in_fp8, load_in_nvfp4 or shared_vllm")
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoProcessor
 
         dtype = _dtype(dtype)
         if liger is None:
@@ -376,6 +392,9 @@ class MeepLanguageModel:
         quantization = None
         if load_in_4bit:
             quantization = four_bit_config(dtype, double_quant, quant_storage)
+            if vision:
+                # Naming modules replaces Transformers' own list, which leaves the output layer out
+                quantization.llm_int8_skip_modules = ["lm_head", "model.visual"]
         # One process per GPU (torchrun, accelerate launch) puts the model on its own GPU
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
         device_map = device_map if device_map is not None else {"": "mps" if _mps.available() else local_rank}
@@ -407,23 +426,28 @@ class MeepLanguageModel:
             if nf4_stacks:
                 loading = _stacked(loading, _nf4_experts.without_stacks())
         model_config = AutoConfig.from_pretrained(model_name, **hub)
+        if vision:
+            _vision.check_family(model_config)
         attention_auto, attention_why = choose_attention(model_config)
         if attn_implementation is None:
             attn_implementation = attention_auto
         check_flash_attention_heads(model_config, attn_implementation)
-        attention = attention_by_part(model_config, attn_implementation)
+        attention = (attention_of_parts(model_config, attn_implementation) if vision
+                     else attention_by_part(model_config, attn_implementation))
         with loading:
             # use_kernels=False: Transformers otherwise fetches kernels from the Hugging Face Hub as it loads, when
             # the package kernels is installed; Meep²'s kernels (Liger, FLA) are its own dependencies, installed
             # with it, so a training runs the code it was installed with, without the network
-            model = AutoModelForCausalLM.from_pretrained(
+            model = (AutoModelForImageTextToText if vision else AutoModelForCausalLM).from_pretrained(
                 model_name, dtype=dtype, attn_implementation=attention, quantization_config=quantization,
                 device_map=device_map, use_kernels=False, **hub, **kwargs,
             )
         nf4_experts = None
         if nf4_stacks is not None:
             nf4_experts = _nf4_experts.load(model, model_name, nf4_stacks, dtype, double_quant)
-        tokenizer = load_tokenizer(model_name, **hub)
+        tokenizer = AutoProcessor.from_pretrained(model_name, **hub) if vision else load_tokenizer(model_name, **hub)
+        if vision:
+            _vision.frozen(model)
         if liger:
             _liger.prepare(model, loss_chunk_budget)
         model.max_seq_length = max_seq_length
@@ -433,7 +457,7 @@ class MeepLanguageModel:
             _linear_attention.patch(model)
         model._meepsquared = {"padding_free": padding_free, "padding_free_reason": refusal, "liger": liger,
                          "split": _split.apply(model), "fp8": load_in_fp8, "nvfp4": load_in_nvfp4,
-                         "nf4_experts": nf4_experts,
+                         "nf4_experts": nf4_experts, "vision": vision,
                          "attention_auto": (attention_auto, attention_why)}
         model._meepsquared["allocator_cap"] = allocator_cap
         if shared_vllm is not None:
@@ -634,3 +658,16 @@ class MeepModel(MeepLanguageModel):
             if not target_modules:
                 raise ValueError("nothing to train: no attention and no MLP modules chosen")
         return MeepLanguageModel.get_peft_model(model, r=r, target_modules=target_modules, **kwargs)
+
+
+class MeepVisionModel(MeepModel):
+    """A model trained on images: its vision tower frozen, LoRA on its language model (see meepsquared._vision)."""
+
+    @staticmethod
+    def from_pretrained(model_name: str, max_seq_length: int = 2048, **kwargs):
+        """The model with its vision tower, and its processor, which TRL's SFTTrainer takes as processing_class.
+
+        max_seq_length counts the images' tokens; the trainer refuses a longer
+        example. The other arguments are MeepLanguageModel.from_pretrained's.
+        """
+        return MeepLanguageModel.from_pretrained(model_name, max_seq_length=max_seq_length, vision=True, **kwargs)
