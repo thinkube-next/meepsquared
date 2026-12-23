@@ -595,8 +595,9 @@ def choose(free: int, margin: int, per_layer: int, per_selective: Optional[int],
 
 def layout_seconds(layout: Recompute, times: dict, layer_count: int) -> float:
     """The seconds the layers' forward and backward passes take under a layout, from one layer's measured `times`."""
-    return (layout.kept(layer_count) * times[NONE] + layout.selective * times.get(SELECTIVE, math.inf)
-            + layout.whole * times[WHOLE])
+    # A model that refuses selective recomputation has no time for it, and no layout with such a layer
+    selective = layout.selective * times[SELECTIVE] if layout.selective else 0.0
+    return layout.kept(layer_count) * times[NONE] + selective + layout.whole * times[WHOLE]
 
 
 def meminfo_bytes(text: str) -> tuple[int, int]:
