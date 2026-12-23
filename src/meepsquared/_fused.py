@@ -196,6 +196,20 @@ def _marked(module, name) -> bool:
     return module.__dict__.get(name, False)
 
 
+def _outside_tower(model) -> list:
+    """The model's modules but those of its vision tower, whose LoRA layers keep PEFT's forward."""
+    from meepsquared import _vision
+
+    vision = _vision.tower(model)
+    inside = set() if vision is None else {id(module) for module in vision.modules()}
+    return [module for module in model.modules() if id(module) not in inside]
+
+
+def applies(model) -> bool:
+    """Whether the model has a LoRA layer the kernels attach to."""
+    return any(_on_linear(module) for module in _outside_tower(model))
+
+
 def apply(model) -> dict:
     """Attach the kernels to the model's LoRA layers; returns how many of each.
 
@@ -206,9 +220,10 @@ def apply(model) -> dict:
     if len(model.active_adapters) != 1:
         raise NotImplementedError("fused_lora works with one active adapter")
     text = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
+    modules = _outside_tower(model)
     in_mlp = set()
     counts = {"mlp": 0, "qkv": 0, "projections": 0}
-    for module in model.modules():
+    for module in modules:
         projections = [getattr(module, name, None) for name in MLP_PROJECTIONS]
         if not all(p is not None and _on_linear(p) for p in projections):
             continue
@@ -224,13 +239,13 @@ def apply(model) -> dict:
             _attach(module, _disabled_mlp_forward(activation, forward), _meepsquared_mlp=forward)
         in_mlp.update(id(p) for p in projections)
         counts["mlp"] += 1
-    for module in model.modules():
+    for module in modules:
         if id(module) in in_mlp or not _on_linear(module):
             continue
         if not _marked(module, "_meepsquared_fused"):
             _attach(module, _projection_forward, _meepsquared_fused=True)
         counts["projections"] += 1
-    for module in model.modules():
+    for module in modules:
         projections = [getattr(module, name, None) for name in QKV_PROJECTIONS]
         if not all(p is not None and _on_linear(p) for p in projections):
             continue

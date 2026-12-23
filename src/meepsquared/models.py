@@ -454,7 +454,7 @@ class MeepLanguageModel:
             nf4_experts = _nf4_experts.load(model, model_name, nf4_stacks, dtype, double_quant)
         tokenizer = AutoProcessor.from_pretrained(model_name, **hub) if vision else load_tokenizer(model_name, **hub)
         if vision:
-            _vision.frozen(model)
+            _vision.without_gradients_while_frozen(model)
         if liger:
             _liger.prepare(model, loss_chunk_budget)
         model.max_seq_length = max_seq_length
@@ -597,6 +597,8 @@ class MeepLanguageModel:
                     print("meepsquared: fused LoRA kernels off: the base layers are NVFP4", flush=True)
         if fused_lora == "auto":
             fused_lora, why = _fused_wanted(model)
+            if fused_lora and not _fused.applies(peft_model):
+                fused_lora, why = False, "LoRA trains no layer of the language model"
             if not fused_lora and not os.environ.get("MEEPSQUARED_QUIET"):
                 print(f"meepsquared: fused LoRA kernels off: {why}", flush=True)
         peft_model._meepsquared_fused_lora = bool(fused_lora)
@@ -652,23 +654,39 @@ class MeepModel(MeepLanguageModel):
     ):
         """get_peft_model, with the targets chosen by kind of module.
 
-        Vision layers are not trained by this version; finetune_vision_layers=True
-        is refused.
+        finetune_vision_layers=True puts LoRA on the vision tower's blocks too,
+        their attention and MLP as the two finetune_*_modules say, beside the
+        language model's layers or, with finetune_language_layers=False, alone.
+        It takes a model loaded with MeepVisionModel (see meepsquared._vision).
         """
+        vision = []
         if finetune_vision_layers:
-            raise NotImplementedError("meepsquared does not train vision layers yet")
-        if target_modules is None:
+            if not (getattr(model, "_meepsquared", None) or {}).get("vision"):
+                raise ValueError("finetune_vision_layers=True: the model was loaded without its vision tower; load "
+                                 "it with MeepVisionModel.from_pretrained")
+            if isinstance(target_modules, str):
+                raise ValueError("finetune_vision_layers=True: a regular expression names every layer to train; name "
+                                 "the vision layers in it and leave finetune_vision_layers out")
+            vision = _vision.targets(model, finetune_attention_modules, finetune_mlp_modules)
+            if not vision:
+                raise ValueError("nothing to train: no attention and no MLP modules chosen")
+        if target_modules is None and vision and not finetune_language_layers:
+            target_modules = []
+        elif target_modules is None:
             if not finetune_language_layers:
                 raise ValueError("nothing to train: finetune_language_layers is False and no target_modules")
             target_modules = (ATTENTION_TARGETS if finetune_attention_modules else []) + (
                 MLP_TARGETS if finetune_mlp_modules else [])
             if not target_modules:
                 raise ValueError("nothing to train: no attention and no MLP modules chosen")
+        if vision:
+            target_modules = list(language_model_targets(model, target_modules)) + vision
         return MeepLanguageModel.get_peft_model(model, r=r, target_modules=target_modules, **kwargs)
 
 
 class MeepVisionModel(MeepModel):
-    """A model trained on images: its vision tower frozen, LoRA on its language model (see meepsquared._vision)."""
+    """A model trained on images: LoRA on its language model, and on its vision tower when finetune_vision_layers is
+    True; the tower is frozen otherwise (see meepsquared._vision)."""
 
     @staticmethod
     def from_pretrained(model_name: str, max_seq_length: int = 2048, **kwargs):

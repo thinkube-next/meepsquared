@@ -196,6 +196,9 @@ def _with_images(bound, info, kind: str) -> bool:
     data = bound.arguments.get("train_dataset")
     columns = getattr(data, "column_names", None)
     if not isinstance(columns, list) or _vision.image_column(columns) is None:
+        if data is not None and _vision.trains(bound.arguments["model"]):
+            raise ValueError("finetune_vision_layers=True: the training data has no column of images ('images' or "
+                             "'image'), so the vision layers would learn nothing")
         return False
     if not info.get("vision"):
         raise ValueError("the training data has images, and the model was loaded without its vision tower; load it "
@@ -208,16 +211,17 @@ def _with_images(bound, info, kind: str) -> bool:
     return True
 
 
-def _image_lengths(trainer, longest: int) -> list:
-    """The token counts of the training data's examples, once every example, evaluation too, is found to fit."""
+def _image_lengths(trainer, longest: int) -> tuple:
+    """(lengths, image tokens) of the training data's examples (see _vision.example_tokens), once every example,
+    evaluation too, is found to fit."""
     from datasets import Dataset
 
     from meepsquared import _vision
 
-    def checked(data, name: str) -> list:
-        lengths = _vision.example_lengths(data, trainer.processing_class, trainer.chat_template)
+    def checked(data, name: str) -> tuple:
+        lengths, image_tokens = _vision.example_tokens(data, trainer.processing_class, trainer.chat_template)
         _vision.check_lengths(lengths, longest, name)
-        return lengths
+        return lengths, image_tokens
 
     evaluation = trainer.eval_dataset
     sets = evaluation if isinstance(evaluation, dict) else {"evaluation data": evaluation}
@@ -336,9 +340,17 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
         trainer = bound.arguments["self"]
         if cut_to is not None:
             trainer.data_collator = CutToLength(trainer.data_collator, cut_to)
-        lengths = None
+        lengths = image_tokens = None
         if images:
-            lengths = _image_lengths(trainer, longest)
+            from meepsquared import _vision
+
+            lengths, image_tokens = _image_lengths(trainer, longest)
+            if not _vision.trains(model):
+                image_tokens = None
+            elif int(os.environ.get("WORLD_SIZE", 1)) > 1 and not all(image_tokens):
+                raise ValueError("finetune_vision_layers=True with several processes: every example needs an image, "
+                                 "as DDP waits for the vision layers' gradients at every step; "
+                                 f"{sum(not held for held in image_tokens)} examples have none")
         if info is not None and info.get("split"):
             from meepsquared import _split
 
@@ -362,7 +374,9 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
                                           lengths)
             layout = _checkpointing.resolve_auto(
                 model, shape, compiled=getattr(model, "_meepsquared_compile_layers", False),
-                refused=ROPE_KEPT if rope_kept else None, batch=batch)
+                refused=ROPE_KEPT if rope_kept else None, batch=batch,
+                image_tokens=image_tokens and _vision.most_image_tokens(image_tokens,
+                                                                        args.per_device_train_batch_size))
             model._meepsquared_checkpointed_layers = layout
             if layout.selective:
                 _rope_off_for_selective(args, given)

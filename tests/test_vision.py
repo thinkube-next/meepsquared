@@ -50,7 +50,7 @@ def model(processor):
         image_token_id=ids("<|image_pad|>"), video_token_id=ids("<|video_pad|>"),
         vision_start_token_id=ids("<|vision_start|>"), vision_end_token_id=ids("<|vision_end|>"))
     model = Qwen3_5ForConditionalGeneration(config)
-    _vision.frozen(model)
+    _vision.without_gradients_while_frozen(model)
     model._meepsquared = {"padding_free": True, "liger": False, "vision": True}
     model.max_seq_length = 256
     return model
@@ -140,6 +140,146 @@ def test_the_language_model_learns_and_the_tower_does_not(model, processor, data
     assert features and all(f.grad_fn is None for f in features)
 
 
+def trained(peft) -> set:
+    """The layers with an adapter: the tower's by their path in a block, the language model's by their last name."""
+    names = {name.split(".lora_")[0] for name, p in peft.named_parameters() if p.requires_grad}
+    return {name.split(".blocks.")[1][2:] if ".visual." in name else name.rsplit(".", 1)[-1] for name in names}
+
+
+ATTENTION, MLP = {"attn.qkv", "attn.proj"}, {"mlp.linear_fc1", "mlp.linear_fc2"}
+LANGUAGE_ATTENTION, LANGUAGE_MLP = {"q_proj", "k_proj", "v_proj", "o_proj"}, {"gate_proj", "up_proj", "down_proj"}
+
+
+@pytest.mark.parametrize("chosen, expected", [
+    ({}, ATTENTION | MLP | LANGUAGE_ATTENTION | LANGUAGE_MLP),
+    ({"finetune_language_layers": False}, ATTENTION | MLP),
+    ({"finetune_mlp_modules": False}, ATTENTION | LANGUAGE_ATTENTION),
+    ({"finetune_attention_modules": False}, MLP | LANGUAGE_MLP),
+    ({"target_modules": ["q_proj"]}, ATTENTION | MLP | {"q_proj"})])
+def test_the_vision_layers_chosen_get_adapters_and_the_merger_none(model, chosen, expected):
+    peft = adapted(model, finetune_vision_layers=True, **chosen)
+    assert trained(peft) == expected
+    assert not any("merger" in name for name, p in peft.named_parameters() if p.requires_grad)
+
+
+def test_a_regular_expression_names_the_vision_layers_itself(model):
+    with pytest.raises(ValueError, match="regular expression"):
+        adapted(model, finetune_vision_layers=True, target_modules=".*q_proj")
+    peft = adapted(model, target_modules=r".*visual\.blocks\.\d+\.attn\.qkv")
+    assert trained(peft) == {"attn.qkv"} and _vision.trains(peft)
+
+
+@pytest.mark.parametrize("checkpointing", [False, True, 1, "selective"])
+@pytest.mark.parametrize("language", [False, True])
+def test_the_vision_layers_learn(model, processor, data, tmp_path, checkpointing, language):
+    peft = adapted(model, finetune_vision_layers=True, finetune_language_layers=language,
+                   use_gradient_checkpointing=checkpointing)
+    before = {name: p.detach().clone() for name, p in peft.named_parameters()}
+    pictures = data.select([0, 1, 3])
+    trainer(peft, processor, pictures, tmp_path, max_steps=2, learning_rate=0.1).train()
+    changed = {name for name, p in peft.named_parameters() if not torch.equal(p, before[name])}
+    assert all("lora_" in name for name in changed)
+    for block in range(2):
+        assert any(f"visual.blocks.{block}." in name for name in changed)
+    assert any("language_model" in name for name in changed) is language
+
+
+def test_recomputing_the_tower_s_blocks_gives_the_same_gradients(model, processor, data, tmp_path):
+    peft = adapted(model, finetune_vision_layers=True)
+    for name, p in peft.named_parameters():
+        if "lora_B" in name:
+            p.data.normal_(std=0.1)
+    batch = trainer(peft, processor, data, tmp_path).data_collator([data[0], data[1]])
+    peft.train()
+    runs = []
+
+    def gradients(layout):
+        _checkpointing.set_checkpointed(peft, layout)
+        runs.clear()
+        peft.zero_grad()
+        peft(**batch).loss.backward()
+        return {name: p.grad.clone() for name, p in peft.named_parameters() if p.grad is not None}, len(runs)
+
+    _vision.blocks(peft)[0].norm1.register_forward_hook(lambda *_: runs.append(1))
+    kept, once = gradients(_checkpointing.Recompute(0, 0, tower=0))
+    recomputed, twice = gradients(_checkpointing.Recompute(0, 0, tower=1))
+    assert (once, twice) == (1, 2) and any("visual" in name for name in kept)
+    assert kept.keys() == recomputed.keys()
+    for name in kept:
+        torch.testing.assert_close(recomputed[name], kept[name])
+
+
+def test_the_tower_s_blocks_are_laid_out_beside_the_layers(model):
+    def flags(peft):
+        return [block.gradient_checkpointing for block in _vision.blocks(peft)]
+
+    peft = adapted(model, finetune_vision_layers=True)
+    assert flags(peft) == [False, False]
+    _checkpointing.set_checkpointed(peft, _checkpointing.Recompute(0, 0, tower=1))
+    assert flags(peft) == [True, False] and _checkpointing.kinds(peft) == ["none", "none"]
+    # Without a number of blocks, they recompute when a layer does
+    _checkpointing.set_checkpointed(peft, 1)
+    assert flags(peft) == [True, True] and _checkpointing.kinds(peft) == ["whole", "none"]
+    _checkpointing.set_checkpointed(peft, 0)
+    assert flags(peft) == [False, False]
+
+
+def test_a_frozen_tower_s_blocks_are_never_recomputed(model):
+    peft = adapted(model, use_gradient_checkpointing=1)
+    assert not any(block.gradient_checkpointing for block in _vision.blocks(peft))
+
+
+def test_the_images_measured_are_the_most_a_micro_batch_can_hold(model):
+    assert _vision.most_image_tokens([[4], [6, 2], [], [7]], 2) == (6, 2, 7)
+    vision = _vision.tower(model)
+    out = vision(**_vision.tower_inputs(vision, (6, 2, 7)))
+    assert out.pooler_output.shape[0] == 15
+
+
+def test_image_tokens_are_those_of_each_image(model, processor, data):
+    lengths, tokens = _vision.example_tokens(data, processor)
+    # 32 x 32 pixels a token: 64 x 96, then 128 x 64 and 32 x 32, no image, and 128 x 32 turned
+    assert tokens == [[6], [8, 1], [], [4]] and lengths == _vision.example_lengths(data, processor)
+
+
+GIB = 2**30
+
+
+def layouts(free, per_layer=GIB, per_block=GIB, block_times=(0.010, 0.014)):
+    figures = _checkpointing.Figures(None, 0, per_layer, None, {"none": 0.030, "whole": 0.040}, 4)
+    tower = _checkpointing.TowerFigures(100, GIB, per_block, dict(zip(("none", "whole"), block_times)), 4)
+    return _checkpointing.choose_with_tower(free, GIB, figures, tower)
+
+
+def test_the_two_layouts_are_chosen_together():
+    # 1 GiB of margin and 1 the tower holds at the least; 4 layers and 4 blocks of 1 GiB
+    assert layouts(10 * GIB) == _checkpointing.Recompute(0, 0, tower=0)
+    # 3 GiB short: a block recomputed costs 4 ms, a layer 10
+    assert layouts(7 * GIB) == _checkpointing.Recompute(0, 0, tower=3)
+    # A block slower to recompute than a layer: the layers give way first
+    assert layouts(7 * GIB, block_times=(0.010, 0.030)) == _checkpointing.Recompute(3, 0, tower=0)
+    # Every block recomputed and still 1 GiB short
+    assert layouts(5 * GIB) == _checkpointing.Recompute(1, 0, tower=4)
+    # Nothing fits: everything recomputes
+    assert layouts(GIB) == _checkpointing.Recompute(4, 0, tower=4)
+
+
+def test_vision_layers_need_images(model, processor, data, tmp_path):
+    peft = adapted(model, finetune_vision_layers=True)
+    with pytest.raises(ValueError, match="no column of images"):
+        trainer(peft, processor, data.remove_columns("images"), tmp_path)
+
+
+def test_several_processes_need_an_image_in_every_example(model, processor, data, tmp_path, monkeypatch):
+    peft = adapted(model, finetune_vision_layers=True)
+    args = trainer(peft, processor, data, tmp_path).args
+    from trl import SFTTrainer
+
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    with pytest.raises(ValueError, match="1 examples have none"):
+        SFTTrainer(model=peft, args=args, train_dataset=data, processing_class=processor)
+
+
 def test_the_language_model_alone_keeps_no_cache_in_training(model):
     """The memory measurement runs the language model by itself, which reads its own config."""
     peft = adapted(model)
@@ -172,10 +312,11 @@ def test_an_image_s_repeated_positions_are_not_read_as_packed_examples(model, pr
     assert given and all(p is None or bool((p.diff() == 1).all()) for p in given)
 
 
-def test_the_merged_model_keeps_the_tower_and_the_checkpoint_s_names(model, processor, data, tmp_path):
+@pytest.mark.parametrize("vision", [False, True])
+def test_the_merged_model_keeps_the_tower_and_the_checkpoint_s_names(model, processor, data, tmp_path, vision):
     from transformers import AutoModelForImageTextToText
 
-    peft = adapted(model).eval()
+    peft = adapted(model, finetune_vision_layers=vision).eval()
     for name, p in peft.named_parameters():
         if "lora_B" in name:
             p.data.normal_(std=0.1)

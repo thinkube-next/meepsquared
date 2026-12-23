@@ -62,11 +62,14 @@ class Recompute:
 
     The first `whole` layers recompute their whole forward; the next
     `selective` layers recompute selectively; the remaining layers keep every
-    activation.
+    activation. `tower` is how many blocks of a vision tower that trains
+    recompute, the first ones, whole; None recomputes all of them when a layer
+    of the language model recomputes, and none otherwise.
     """
 
     whole: int = 0
     selective: int = 0
+    tower: Optional[int] = None
 
     @property
     def checkpointed(self) -> int:
@@ -173,12 +176,20 @@ def set_checkpointed(model, checkpointed) -> int:
     layer count.
 
     Transformers gives every layer the whole-recompute checkpoint function; the
-    selective layers get meepsquared's, with the policy for this model.
+    selective layers get meepsquared's, with the policy for this model. The
+    blocks of a vision tower that trains are laid out beside them; a frozen
+    tower's keep nothing, and are left off.
     """
+    from meepsquared import _vision
+
     base = owner(model)
     layout = checkpointed if isinstance(checkpointed, Recompute) else Recompute(checkpointed, 0)
     all_layers = layers(model)
-    if layout.checkpointed > 0:
+    blocks = _vision.blocks(model)
+    of_tower = (len(blocks) if layout.checkpointed else 0) if layout.tower is None else layout.tower
+    if not _vision.trains(model):
+        of_tower = 0
+    if layout.checkpointed > 0 or of_tower > 0:
         base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         base.enable_input_require_grads()
     elif getattr(base, "is_gradient_checkpointing", False):
@@ -189,6 +200,8 @@ def set_checkpointed(model, checkpointed) -> int:
         layer._meepsquared_selective = layout.whole <= index < layout.checkpointed
         if layer._meepsquared_selective:
             layer._gradient_checkpointing_func = selective
+    for index, block in enumerate(blocks):
+        block.gradient_checkpointing = index < of_tower
     return len(all_layers)
 
 
@@ -290,14 +303,14 @@ def empty_cache() -> None:
         torch.mps.empty_cache()
 
 
-def _held(trunk, base, layout: Recompute, shape: Shape) -> int:
-    """What one forward pass of the decoder allocates and keeps, with the layers laid out as `layout`."""
+def _held(forward, base, layout: Recompute) -> int:
+    """What one forward pass allocates and keeps, with the layers laid out as `layout`; `forward` runs it."""
     device = next(base.parameters()).device
     set_checkpointed(base, layout)
     gc.collect()  # garbage freed during the forward would count against what it allocates
     synchronize(device)
     before = allocated(device)
-    out = trunk(**shape.inputs(device))
+    out = forward()
     synchronize(device)
     after = allocated(device)
     del out
@@ -308,6 +321,8 @@ class _Measuring:
     """The model in training mode with its layers free to be laid out; put back as they were on exit."""
 
     def __init__(self, model):
+        from meepsquared import _vision
+
         self.base = _unwrapped(model)
         # The decoder alone: the output layer's logits (tokens by vocabulary, 15 GiB
         # for 32 rows of 1,024 tokens and a 250k vocabulary) hold the same with or
@@ -315,16 +330,21 @@ class _Measuring:
         # A tagger's encoder alone: its heads hold the same with or without checkpointing
         self.trunk = trunk(model)
         self.layers = layers(model)
+        self.blocks = _vision.blocks(model)
+
+    def forward(self, shape: Shape):
+        """One forward pass of the trunk on a batch of `shape`."""
+        return self.trunk(**shape.inputs(next(self.base.parameters()).device))
 
     def __enter__(self):
         self.state = [(layer.gradient_checkpointing, layer.__dict__.get("_meepsquared_selective", False),
-                       layer.__dict__.get("_gradient_checkpointing_func")) for layer in self.layers]
+                       layer.__dict__.get("_gradient_checkpointing_func")) for layer in self.layers + self.blocks]
         self.was_training = self.base.training
         self.base.train()
         return self
 
     def __exit__(self, *exc):
-        for layer, (flag, selective, function) in zip(self.layers, self.state):
+        for layer, (flag, selective, function) in zip(self.layers + self.blocks, self.state):
             layer.gradient_checkpointing = flag
             layer._meepsquared_selective = selective
             if function is not None:
@@ -394,9 +414,9 @@ def measure(model, shape: Shape) -> tuple:
     """
     with _Measuring(model) as m:
         total = len(m.layers)
-        _held(m.trunk, m.base, Recompute(total), shape)  # the first forward allocates workspaces (cuBLAS, Triton)
-        every = _held(m.trunk, m.base, Recompute(total), shape)
-        but_one = _held(m.trunk, m.base, Recompute(total - 1), shape)
+        _held(lambda: m.forward(shape), m.base, Recompute(total))  # the first forward allocates workspaces (cuBLAS, Triton)
+        every = _held(lambda: m.forward(shape), m.base, Recompute(total))
+        but_one = _held(lambda: m.forward(shape), m.base, Recompute(total - 1))
     return every, but_one - every
 
 
@@ -406,8 +426,8 @@ def measure_selective(model, shape: Shape) -> int:
     selective."""
     with _Measuring(model) as m:
         total = len(m.layers)
-        every = _held(m.trunk, m.base, Recompute(total), shape)
-        one_selective = _held(m.trunk, m.base, Recompute(total - 1, 1), shape)
+        every = _held(lambda: m.forward(shape), m.base, Recompute(total))
+        one_selective = _held(lambda: m.forward(shape), m.base, Recompute(total - 1, 1))
     return one_selective - every
 
 
@@ -416,58 +436,64 @@ def _detached(value):
 
 
 def time_layer(model, shape: Shape, settings: tuple, repeats: int = 3) -> dict:
-    """Seconds of one forward and backward pass of the first decoder layer on a batch of `shape`, per setting.
-
-    The layer's call is captured from one forward pass of the decoder on the
-    batch (its hidden states and the arguments the model passes it), then
-    replayed by itself under each setting in `settings` ("none", "selective",
-    "whole"): once to warm up, then `repeats` times timed, and the median
-    counts. The adapter gradients it produces are discarded.
-    """
+    """Seconds of one forward and backward pass of the first decoder layer on a batch of `shape`, per setting (see
+    _time_first)."""
     with _Measuring(model) as m:
-        first = m.layers[0]
-        device = next(m.base.parameters()).device
-        captured = {}
-
-        def capture(module, args, kwargs):
-            captured["args"], captured["kwargs"] = args, kwargs
-
-        handle = first.register_forward_pre_hook(capture, with_kwargs=True)
-        try:
-            with torch.no_grad():
-                m.trunk(**shape.inputs(device))
-        finally:
-            handle.remove()
-        args = list(tree_map(_detached, captured["args"]))
-        kwargs = tree_map(_detached, captured["kwargs"])
-        args[0] = args[0].requires_grad_(True)
-        parameters = [p for p in first.parameters() if p.requires_grad]
-
-        def run() -> None:
-            out = first(*args, **kwargs)
-            out = out[0] if isinstance(out, tuple) else out
-            out.float().sum().backward()
-            for p in parameters:
-                p.grad = None
-            args[0].grad = None
-
-        def timed() -> float:
-            synchronize(device)
-            start = time.perf_counter()
-            run()
-            synchronize(device)
-            return time.perf_counter() - start
-
         functions = {WHOLE: _selective.whole_checkpoint_function(),
                      SELECTIVE: _selective.checkpoint_function(model) if SELECTIVE in settings else None}
-        seconds = {}
-        for setting in settings:
-            first.gradient_checkpointing = setting != NONE
-            first._meepsquared_selective = setting == SELECTIVE
-            if setting != NONE:
-                first._gradient_checkpointing_func = functions[setting]
-            run()
-            seconds[setting] = statistics.median(timed() for _ in range(repeats))
+        return _time_first(m.layers[0], lambda: m.forward(shape), functions, settings, repeats)
+
+
+def _time_first(first, forward, functions: dict, settings: tuple, repeats: int = 3) -> dict:
+    """Seconds of one forward and backward pass of the layer `first`, per setting.
+
+    The layer's call is captured from one pass of `forward`, which runs the
+    model that holds it (its hidden states and the arguments the model passes
+    it), then replayed by itself under each setting in `settings` ("none",
+    "selective", "whole"), with that setting's checkpoint function: once to
+    warm up, then `repeats` times timed, and the median counts. The adapter
+    gradients it produces are discarded.
+    """
+    device = next(first.parameters()).device
+    captured = {}
+
+    def capture(module, args, kwargs):
+        captured["args"], captured["kwargs"] = args, kwargs
+
+    handle = first.register_forward_pre_hook(capture, with_kwargs=True)
+    try:
+        with torch.no_grad():
+            forward()
+    finally:
+        handle.remove()
+    args = list(tree_map(_detached, captured["args"]))
+    kwargs = tree_map(_detached, captured["kwargs"])
+    args[0] = args[0].requires_grad_(True)
+    parameters = [p for p in first.parameters() if p.requires_grad]
+
+    def run() -> None:
+        out = first(*args, **kwargs)
+        out = out[0] if isinstance(out, tuple) else out
+        out.float().sum().backward()
+        for p in parameters:
+            p.grad = None
+        args[0].grad = None
+
+    def timed() -> float:
+        synchronize(device)
+        start = time.perf_counter()
+        run()
+        synchronize(device)
+        return time.perf_counter() - start
+
+    seconds = {}
+    for setting in settings:
+        first.gradient_checkpointing = setting != NONE
+        first._meepsquared_selective = setting == SELECTIVE
+        if setting != NONE:
+            first._gradient_checkpointing_func = functions[setting]
+        run()
+        seconds[setting] = statistics.median(timed() for _ in range(repeats))
     return seconds
 
 
@@ -564,12 +590,13 @@ def choose(free: int, margin: int, per_layer: int, per_selective: Optional[int],
         return Recompute(layer_count, 0)
     if not times:
         return fitting[0]
+    return min(fitting, key=lambda layout: layout_seconds(layout, times, layer_count))
 
-    def cost(layout: Recompute) -> float:
-        return (layout.kept(layer_count) * times[NONE] + layout.selective * times.get(SELECTIVE, math.inf)
-                + layout.whole * times[WHOLE])
 
-    return min(fitting, key=cost)
+def layout_seconds(layout: Recompute, times: dict, layer_count: int) -> float:
+    """The seconds the layers' forward and backward passes take under a layout, from one layer's measured `times`."""
+    return (layout.kept(layer_count) * times[NONE] + layout.selective * times.get(SELECTIVE, math.inf)
+            + layout.whole * times[WHOLE])
 
 
 def meminfo_bytes(text: str) -> tuple[int, int]:
@@ -704,20 +731,87 @@ def measure_figures(model, shape: Shape, compiled: bool = False, refused: Option
     return Figures(shape, every, per_layer, per_selective, times, len(layers(base)))
 
 
+@dataclasses.dataclass(frozen=True)
+class TowerFigures:
+    """One block of a vision tower that trains, measured on a micro-batch's images: what the tower holds with every
+    block recomputed, what a block that keeps everything adds, and the seconds of a block's forward and backward
+    pass, keeping everything and recomputed whole."""
+
+    image_tokens: int
+    every: int
+    per_block: int
+    times: dict
+    block_count: int
+
+    def text(self) -> str:
+        return (f"one block for {self.image_tokens:,} image tokens: {self.per_block / 2**30:.2f} GiB keeping "
+                f"everything, {self.every / self.block_count / 2**30:.2f} recomputed; its forward and backward "
+                f"{self.times[NONE] * 1000:.0f} / {self.times[WHOLE] * 1000:.0f} ms in that order")
+
+
+def measure_tower(model, image_tokens: tuple) -> TowerFigures:
+    """The figures of the model's vision tower for one micro-batch, whose images have so many tokens each."""
+    from meepsquared import _vision
+
+    vision = _vision.tower(model)
+    with _Measuring(model) as m:
+        def forward():
+            return vision(**_vision.tower_inputs(vision, image_tokens))
+
+        total = len(m.blocks)
+        _held(forward, m.base, Recompute(tower=total))  # the first forward allocates workspaces
+        every = _held(forward, m.base, Recompute(tower=total))
+        but_one = _held(forward, m.base, Recompute(tower=total - 1))
+        times = _time_first(m.blocks[0], forward, {WHOLE: _selective.whole_checkpoint_function()}, (NONE, WHOLE))
+    return TowerFigures(sum(image_tokens), every, but_one - every, times, total)
+
+
+def choose_with_tower(free: int, margin: int, figures: Figures, tower: TowerFigures) -> Recompute:
+    """The cheapest layout of the language model's layers and the tower's blocks together that fits.
+
+    At the end of the forward pass both hold what they keep, so for each number
+    of blocks recomputed, the layers get the memory the tower leaves (see
+    choose), and the pair with the lowest measured time wins; of equal times,
+    the one that recomputes fewer blocks. When none fits, everything
+    recomputes.
+    """
+    best, lowest = Recompute(figures.layer_count, 0, tower.block_count), math.inf
+    for recomputed in range(tower.block_count + 1):
+        kept = tower.block_count - recomputed
+        left = free - tower.every - kept * tower.per_block
+        layout = choose(left, margin, figures.per_layer, figures.per_selective, figures.times, figures.layer_count)
+        if not layout_fits(left, margin, figures.per_layer, figures.per_selective, figures.layer_count, layout):
+            continue
+        seconds = (layout_seconds(layout, figures.times, figures.layer_count) + kept * tower.times[NONE]
+                   + recomputed * tower.times[WHOLE])
+        if seconds < lowest:
+            best, lowest = dataclasses.replace(layout, tower=recomputed), seconds
+    return best
+
+
 def resolve_auto(model, shape: Shape, compiled: bool = False, refused: Optional[str] = None,
-                 batch: Optional[str] = None) -> Recompute:
+                 batch: Optional[str] = None, image_tokens: Optional[tuple] = None) -> Recompute:
     """The layout "auto" chooses for this batch, measured on the model's GPU (see choose); sets it. `refused` leaves
     selective recomputation out of the choice, for that reason; `batch` names the batch in the line printed, else
-    the shape does."""
+    the shape does. `image_tokens`, given when the vision tower trains, are the tokens of each image of the
+    micro-batch with the most: the tower's blocks are then laid out too."""
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
     device = next(base.parameters()).device
     figures = measure_figures(model, shape, compiled, refused)
+    tower = measure_tower(model, image_tokens) if image_tokens else None
     free, total = free_memory(device)
-    layout = choose(free, margin(device, free, total), figures.per_layer, figures.per_selective, figures.times, figures.layer_count)
+    kept_free = margin(device, free, total)
+    if tower is None:
+        layout = choose(free, kept_free, figures.per_layer, figures.per_selective, figures.times, figures.layer_count)
+    else:
+        layout = choose_with_tower(free, kept_free, figures, tower)
     set_checkpointed(model, layout)
     if not os.environ.get("MEEPSQUARED_QUIET"):
         refusal = refused or _selective.refusal(model, compiled)
         print(f"meepsquared: checkpointing {layout.text(figures.layer_count)} ({figures.text(batch)}; "
               f"free: {free / 2**30:.0f} of {total / 2**30:.0f} GiB"
               + (f"; selective recomputation not offered: {refusal}" if refusal else "") + ")", flush=True)
+        if tower is not None:
+            print(f"meepsquared: checkpointing {layout.tower} of {tower.block_count} vision blocks ({tower.text()})",
+                  flush=True)
     return layout
