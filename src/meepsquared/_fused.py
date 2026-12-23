@@ -192,6 +192,15 @@ def _fused_qkv(attention):
         _attach(getattr(attention, name), forward, _meepsquared_qkv=state, _meepsquared_fused=True)
 
 
+def release(model) -> None:
+    """Drop the K and V a forward pass that failed left for k_proj and v_proj: they hold the pass's whole graph, and
+    with it its activations, until the next pass reaches the same attention module."""
+    for module in model.modules():
+        state = module.__dict__.get("_meepsquared_qkv")
+        if state is not None:
+            state.pending.clear()
+
+
 def _marked(module, name) -> bool:
     return module.__dict__.get(name, False)
 

@@ -1840,8 +1840,8 @@ class TrainingJob:
 
         from trl import GRPOConfig, SFTConfig
 
-        from meepsquared import (_allocator, _batches, _checkpointing, _compile, _data_checks, _liger, _milestones,
-                                 _moe, _mps, _preprocess, _selective, _sessions, _unified_memory, _vision,
+        from meepsquared import (_allocator, _batches, _checkpointing, _compile, _data_checks, _fused, _liger,
+                                 _milestones, _moe, _mps, _preprocess, _selective, _sessions, _unified_memory, _vision,
                                  chat_templates)
         from meepsquared.models import (DEFAULT_TARGETS, MeepLanguageModel, MeepVisionModel, _fused_wanted,
                                         keeps_examples_apart)
@@ -2144,6 +2144,7 @@ class TrainingJob:
                 # A batch whose measurement itself overflows the allocator's cap does not fit
                 if not _mps.out_of_memory(error):
                     raise
+                _fused.release(peft_model)
                 _checkpointing.empty_cache()
                 if micro == 1:
                     raise
@@ -2771,7 +2772,7 @@ def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: i
     """
     import torch
 
-    from meepsquared import _checkpointing, _mps, _sessions
+    from meepsquared import _checkpointing, _fused, _mps, _sessions
 
     inputs_of = inputs_of if inputs_of is not None else _sessions.language_model_inputs
     budget = _checkpointing.peak_budget(device, margin) if margin is not None else None
@@ -2814,7 +2815,9 @@ def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: i
         if ran_out:
             # The error's traceback held the failed step's frames, and with them its activations; outside the except
             # block it is gone, but frames in a reference cycle wait for the garbage collector: they are collected
-            # before the cache is emptied, or the next timing starts with the failed step's memory still held
+            # before the cache is emptied, or the next timing starts with the failed step's memory still held. So do
+            # the outputs the fused projections keep for one another
+            _fused.release(peft_model)
             gc.collect()
             _checkpointing.empty_cache()
         if layout_given:

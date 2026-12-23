@@ -106,6 +106,34 @@ def test_k_proj_alone_computes_its_own(tiny_model):
 
 
 @cuda
+def test_a_pass_that_failed_holds_nothing_once_released(tiny_model):
+    import gc
+    import weakref
+
+    from meepsquared import _fused
+
+    model = with_adapters(tiny_model, target_modules=["q_proj", "k_proj", "v_proj", "o_proj"])
+    _fused.apply(model)
+    seen = []
+
+    def run_out(module, args, out):
+        # As memory runs out after q_proj, before k_proj takes its part
+        seen.append(weakref.ref(out))
+        raise torch.OutOfMemoryError("out of memory")
+
+    layer = model.get_base_model().model.layers[1]
+    hook = layer.self_attn.q_proj.register_forward_hook(run_out)
+    layer.register_forward_pre_hook(lambda module, args: seen.append(weakref.ref(args[0])))
+    with pytest.raises(torch.OutOfMemoryError):
+        model(input_ids=torch.tensor([[3, 4, 5, 6]]))
+    hook.remove()
+    state = layer.self_attn.q_proj._meepsquared_qkv
+    assert set(state.pending) == {"x", "k_proj", "v_proj"}
+    _fused.release(model)
+    gc.collect()
+    assert not state.pending and all(ref() is None for ref in seen)
+
+
 def test_fused_mlp_and_projections_train_like_peft(tiny_model):
     model = tiny_model.to("cuda", torch.bfloat16)
     reference = with_adapters(copy.deepcopy(model))
