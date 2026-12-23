@@ -75,11 +75,17 @@ With `use_gradient_checkpointing="auto"`, the default, Meep² measures a layer o
 
 A training job also times its steps on its own images, and compares their real peak with the free memory. When the steps take too much, it recomputes more vision blocks first, then more language layers.
 
-Batches with images are padded: padding-free batches and packing are for text.
+== Batches
+
+The examples of a batch are laid end to end in one row, without padding, as for text (see xref:sft.adoc[SFT]). Images of different sizes make examples of very different lengths, so padding would cost the most here. Each example attends to itself only, and each image keeps its own positions.
+
+This needs an attention that keeps the examples apart, and for Qwen 3.5 flash-linear-attention, which Meep² installs. Otherwise the batches are padded, and the plan says why. To pad them yourself, set `Overrides(padding_free=False)`, or `padding_free=False` in the `SFTConfig`. With a data collator of your own, the batches are your collator's.
+
+A training job can count its batch in tokens: `Recipe(tokens_per_update=16384)` puts as many examples in each micro-batch as fit, image tokens included.
 
 == What is refused
 
 * Model types other than Qwen 3.5.
 * The FP8 and NVFP4 methods, and weights shared with vLLM.
 * GRPO on images, and streamed datasets with images.
-* In a training job: a batch counted in tokens (`tokens_per_update`), and `milestone_eval`, whose questions are text.
+* In a training job: `milestone_eval`, whose questions are text.

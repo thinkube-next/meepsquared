@@ -46,6 +46,12 @@ on, whether meepsquared turned it on or the config gave it, the trainer is built
 without max_length, and the examples are cut to it as they reach the data
 collator, keeping their start, as TRL 0.29 cuts them while preparing the
 dataset.
+
+TRL refuses padding_free on data with images, whose collator only pads. A model
+that trains padding-free trains so on images too: the trainer is built padded,
+and its collator's batches are then laid end to end (see
+meepsquared._vision.EndToEnd). A data collator of the caller's own is left as it
+is, and its batches padded.
 """
 
 import functools
@@ -211,6 +217,19 @@ def _with_images(bound, info, kind: str) -> bool:
     return True
 
 
+def _check_end_to_end(info, args, bound) -> None:
+    """Refuse padding_free=True on data with images where the batches cannot be laid end to end."""
+    if not info["padding_free"]:
+        raise ValueError("padding_free=True, and this model cannot train padding-free: "
+                         f"{info.get('padding_free_reason')}")
+    if bound.arguments.get("data_collator") is not None:
+        raise ValueError("padding_free=True on data with images takes no data_collator: meepsquared lays the "
+                         "batches of TRL's collator end to end")
+    if args.packing:
+        raise ValueError("packing=True: TRL does not pack examples with images into rows ahead; padding_free=True "
+                         "lays each batch's examples end to end, leave packing out")
+
+
 def _image_lengths(trainer, longest: int) -> tuple:
     """(lengths, image tokens) of the training data's examples (see _vision.example_tokens), once every example,
     evaluation too, is found to fit."""
@@ -257,7 +276,7 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
         bound = signature.bind(*call_args, **call_kwargs)
         model, args = bound.arguments.get("model"), bound.arguments.get("args")
         info = getattr(model, "_meepsquared", None)
-        cut_to, images, longest = None, False, None
+        cut_to, images, longest, end_to_end = None, False, None, False
         if info is not None:
             if args is None:
                 name = str(model.config._name_or_path).rstrip("/").split("/")[-1]
@@ -270,7 +289,11 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
                 longest = model.max_seq_length if longest is None else longest
                 args.max_length = None
             if kind == "sft" and "padding_free" not in given:
-                args.padding_free = info["padding_free"] and not images
+                own_collator = images and bound.arguments.get("data_collator") is not None
+                args.padding_free = info["padding_free"] and not own_collator
+            end_to_end = images and args.padding_free
+            if end_to_end:
+                _check_end_to_end(info, args, bound)
             if (kind == "sft" and trl_1 and args.padding_free and not args.packing
                     and args.max_length is not None):
                 # Set by meepsquared or given in the config alike: TRL 1.x refuses the pair
@@ -336,14 +359,26 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
                 if checkpointing in _checkpointing.AUTO and (getattr(args, "fsdp", None) or info.get("split")):
                     raise ValueError("use_gradient_checkpointing='auto' measures one GPU's memory; under FSDP or "
                                      "with a model spread over GPUs, give True, False or a number of layers")
+        if end_to_end:
+            args.padding_free = False
         try:
             trainer_init(*bound.args, **bound.kwargs)
         finally:
+            if end_to_end:
+                args.padding_free = True
             if cut_to is not None:
                 args.max_length = cut_to
         trainer = bound.arguments["self"]
         if cut_to is not None:
             trainer.data_collator = CutToLength(trainer.data_collator, cut_to)
+        if end_to_end:
+            from meepsquared import _vision
+
+            # The padding to a multiple is of the whole row, after the examples are laid end to end
+            trainer.data_collator.pad_to_multiple_of = None
+            trainer.data_collator = _vision.EndToEnd(trainer.data_collator, model,
+                                                     trainer.processing_class.tokenizer.pad_token_id,
+                                                     args.pad_to_multiple_of)
         lengths = image_tokens = None
         if images:
             from meepsquared import _vision

@@ -454,7 +454,7 @@ class MeepLanguageModel:
             nf4_experts = _nf4_experts.load(model, model_name, nf4_stacks, dtype, double_quant)
         tokenizer = AutoProcessor.from_pretrained(model_name, **hub) if vision else load_tokenizer(model_name, **hub)
         if vision:
-            _vision.without_gradients_while_frozen(model)
+            _vision.prepare(model)
         if liger:
             _liger.prepare(model, loss_chunk_budget)
         model.max_seq_length = max_seq_length
