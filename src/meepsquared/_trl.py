@@ -10,11 +10,12 @@ from the model unless its config gives them:
   sequence, with position ids that restart at each example, so no compute
   goes to padding. from_pretrained decides whether the model can train that
   way (models.padding_free_ok).
-- gradient_checkpointing: as get_peft_model's use_gradient_checkpointing set it.
+- activation_checkpointing (Transformers' older name for it, gradient_checkpointing,
+  is kept equal): as get_peft_model's use_gradient_checkpointing set it.
   With some layers checkpointed (a number, a fraction, "selective", or "auto",
   which measures, once the trainer has tokenized the data, what a micro-batch
   of the data's longest examples needs; see measured_shape), meepsquared sets the layers
-  and the Trainer is told gradient_checkpointing=False, as it would otherwise
+  and the Trainer is told activation_checkpointing=False, as it would otherwise
   checkpoint every layer again in train(). Where a layer may be recomputed
   selectively, Liger's rotary embedding is left off: its kernel rotates q and
   k in place, over the projection outputs such a layer keeps.
@@ -56,6 +57,17 @@ from meepsquared import _checkpointing
 _GIVEN = "_meepsquared_given"
 # Padded batches of a model with compiled layers are padded to a multiple of this
 COMPILED_PAD_MULTIPLE = 128
+# Transformers' name for the setting its Trainer reads in train(), and the older name, which TRL reads
+_CHECKPOINTING_NAMES = {"activation_checkpointing": "gradient_checkpointing",
+                        "activation_checkpointing_kwargs": "gradient_checkpointing_kwargs"}
+
+
+def _set_checkpointing(args, on: bool, kwargs=None) -> None:
+    """Whether the Trainer checkpoints every layer in train(), under both names: Transformers makes them equal only
+    when the config is built. `kwargs`, when given, are the checkpoint function's."""
+    args.activation_checkpointing = args.gradient_checkpointing = on
+    if kwargs is not None:
+        args.activation_checkpointing_kwargs = args.gradient_checkpointing_kwargs = kwargs
 
 
 def _cut(example: dict, max_length: int) -> dict:
@@ -224,7 +236,8 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
     @functools.wraps(config_init)
     def config_init_recording(self, *args, **kwargs):
         config_init(self, *args, **kwargs)
-        object.__setattr__(self, _GIVEN, set(kwargs))
+        # A setting given under either of its names is recorded under the older one
+        object.__setattr__(self, _GIVEN, {_CHECKPOINTING_NAMES.get(name, name) for name in kwargs})
 
     config_cls.__init__ = config_init_recording
 
@@ -300,9 +313,8 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
             checkpointing = getattr(model, "_meepsquared_gradient_checkpointing", None)
             if checkpointing is True or checkpointing is False or checkpointing is None:
                 if checkpointing is not None and "gradient_checkpointing" not in given:
-                    args.gradient_checkpointing = checkpointing
-                    if checkpointing and "gradient_checkpointing_kwargs" not in given:
-                        args.gradient_checkpointing_kwargs = {"use_reentrant": False}
+                    default = checkpointing and "gradient_checkpointing_kwargs" not in given
+                    _set_checkpointing(args, checkpointing, {"use_reentrant": False} if default else None)
                 elif checkpointing and not args.gradient_checkpointing:
                     # The config turns off what get_peft_model turned on
                     model.gradient_checkpointing_disable()
@@ -312,7 +324,7 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
                 if given & {"gradient_checkpointing", "gradient_checkpointing_kwargs"}:
                     raise ValueError(f"use_gradient_checkpointing={checkpointing!r} sets the checkpointed layers "
                                      "itself; leave gradient_checkpointing out of the config")
-                args.gradient_checkpointing = False
+                _set_checkpointing(args, False)
                 if checkpointing in _checkpointing.AUTO and (getattr(args, "fsdp", None) or info.get("split")):
                     raise ValueError("use_gradient_checkpointing='auto' measures one GPU's memory; under FSDP or "
                                      "with a model spread over GPUs, give True, False or a number of layers")

@@ -148,6 +148,37 @@ def test_some_layers_checkpointed_are_set_by_meepsquared_not_the_trainer(tiny_mo
         trainer(model, tokenizer, tmp_path, gradient_checkpointing=True)
 
 
+@pytest.mark.parametrize("setting, kinds", [
+    (False, ["none", "none"]), (1, ["whole", "none"]), ("selective", ["selective", "selective"]),
+    (True, ["whole", "whole"])])
+def test_the_layers_train_as_they_were_laid_out(tiny_model, tokenizer, tmp_path, setting, kinds):
+    from transformers import TrainerCallback
+
+    from meepsquared import _checkpointing
+
+    seen = []
+
+    class Layers(TrainerCallback):
+        def on_step_end(self, args, state, control, model=None, **kwargs):
+            seen.append(_checkpointing.kinds(model))
+
+    model = MeepLanguageModel.get_peft_model(tiny_model, r=4, use_gradient_checkpointing=setting)
+    t = trainer(model, tokenizer, tmp_path)
+    t.add_callback(Layers())
+    t.train()
+    assert seen == [kinds]
+
+
+def test_checkpointing_given_under_its_newer_name(tiny_model, tokenizer, tmp_path):
+    model = MeepLanguageModel.get_peft_model(tiny_model, r=4, use_gradient_checkpointing=True)
+    t = trainer(model, tokenizer, tmp_path, activation_checkpointing=False)
+    assert t.args.activation_checkpointing is False
+    assert not model.base_model.model.is_gradient_checkpointing
+    model._meepsquared_gradient_checkpointing = 1
+    with pytest.raises(ValueError, match="leave gradient_checkpointing out"):
+        trainer(model, tokenizer, tmp_path, activation_checkpointing=True)
+
+
 def test_compiled_layers_pad_to_a_multiple(tiny_model, tokenizer, tmp_path):
     tiny_model._meepsquared = {"padding_free": False, "liger": False}
     model = MeepLanguageModel.get_peft_model(tiny_model, r=4, use_gradient_checkpointing=False, compile_layers=True)
