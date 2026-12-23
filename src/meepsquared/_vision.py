@@ -41,18 +41,6 @@ def image_column(columns):
     return next((name for name in IMAGE_COLUMNS if name in (columns or ())), None)
 
 
-def tower_names(model) -> list:
-    """The names of the sub-models beside the language model: the vision tower."""
-    from transformers import PreTrainedModel
-
-    decoder = model.get_decoder()
-    modules = list(model.named_modules())
-    prefix = next(name for name, module in modules if module is decoder)
-    return [name for name, module in modules
-            if name and isinstance(module, PreTrainedModel) and module is not decoder
-            and not prefix.startswith(name + ".")]
-
-
 def frozen(model) -> None:
     """The images' features computed without gradients, from now on."""
     holder = model.base_model

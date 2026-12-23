@@ -3,6 +3,7 @@
 * xref:training-job.adoc[Training jobs]
 * Guides
 ** xref:sft.adoc[LoRA and QLoRA]
+** xref:images.adoc[Images]
 ** xref:mixture-of-experts.adoc[Mixture of experts]
 ** xref:grpo.adoc[GRPO]
 ** xref:tagging.adoc[Tagging and parsing]
