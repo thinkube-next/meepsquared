@@ -450,7 +450,7 @@ def test_the_merged_model_keeps_the_tower_and_the_checkpoint_s_names(model, proc
     for name, p in peft.named_parameters():
         if "lora_B" in name:
             p.data.normal_(std=0.1)
-    batch = trainer(peft, processor, data, tmp_path / "out").data_collator([data[1]])
+    batch = trainer(peft, processor, data, tmp_path / "out", padding_free=False).data_collator([data[1]])
     peft.eval()
     with torch.no_grad():
         expected = peft(**batch).logits
