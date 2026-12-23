@@ -105,7 +105,6 @@ def test_k_proj_alone_computes_its_own(tiny_model):
     torch.testing.assert_close(attention.v_proj(x), expected.v_proj(x), atol=1e-5, rtol=1e-5)
 
 
-@cuda
 def test_a_pass_that_failed_holds_nothing_once_released(tiny_model):
     import gc
     import weakref
@@ -134,6 +133,7 @@ def test_a_pass_that_failed_holds_nothing_once_released(tiny_model):
     assert not state.pending and all(ref() is None for ref in seen)
 
 
+@cuda
 def test_fused_mlp_and_projections_train_like_peft(tiny_model):
     model = tiny_model.to("cuda", torch.bfloat16)
     reference = with_adapters(copy.deepcopy(model))

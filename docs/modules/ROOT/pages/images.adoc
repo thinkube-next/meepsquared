@@ -73,6 +73,8 @@ An image takes as many tokens as the processor gives it: more for a larger image
 
 With `use_gradient_checkpointing="auto"`, the default, Meep² measures a layer on a batch as long as the longest examples, image tokens included, and recomputes only as many layers as the free memory requires. Frozen vision layers run without gradients and keep nothing for the backward pass. When they train, Meep² measures one vision block too, on the largest images a micro-batch can hold, and chooses how many vision blocks and how many language layers to recompute: the pair with the lowest measured time that fits.
 
+A training job also times its steps on its own images, and compares their real peak with the free memory. When the steps take too much, it recomputes more vision blocks first, then more language layers.
+
 Batches with images are padded: padding-free batches and packing are for text.
 
 == What is refused
