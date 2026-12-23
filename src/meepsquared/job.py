@@ -2213,7 +2213,7 @@ class TrainingJob:
             accumulation = batching(micro, None)[0]
             share = f"{per_process} examples"
 
-        figures = None
+        figures = tower_figures = None
         if measure:
             every, per_layer, free, total = measurement(micro, slots)
             figures = _measure_figures(peft_model, shape(micro, slots), every, per_layer, compiled)
@@ -2286,7 +2286,7 @@ class TrainingJob:
                             f"{recomputed} of {block_count} vision blocks recompute", why)
 
         if block_count:
-            decisions.append(blocks_decision(layout, tower_figures.text() if measure else "not measured"))
+            decisions.append(blocks_decision(layout, tower_figures.text() if tower_figures is not None else "not measured"))
         if by_tokens:
             def micro_text(rows) -> str:
                 if rows is None:
@@ -2536,7 +2536,7 @@ class TrainingJob:
             timing, layout, corrected = _timed_steps_fitting(
                 trainer, peft_model, largest, accumulation, timed, eval_largest, layout, figures, layer_count,
                 device, overrides.checkpointed_layers is not None, None if fit.swap else margin_bytes, inputs_of,
-                block_count)
+                tower_figures)
             if corrected:
                 for i, d in enumerate(decisions):
                     if d.name == "checkpointed_layers":
@@ -2751,7 +2751,7 @@ def _liger_text(args) -> str:
 
 def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: int, eval_shape, layout, figures,
                          layer_count: int, device, layout_given: bool, margin: Optional[int], inputs_of=None,
-                         block_count: int = 0):
+                         tower=None):
     """Time the steps on the largest micro-batch (meepsquared._sessions.time_steps) and check their real peak
     against the memory.
 
@@ -2764,8 +2764,10 @@ def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: i
     timed the same way, until none is left between. A layout given by hand
     is not changed: the error says what happened. Returns (timing, layout,
     text), the text saying what was corrected, "" when nothing. inputs_of: how a batch of a shape is made (see
-    meepsquared._sessions.time_steps), a language model's when None. block_count: the vision blocks that train; the
-    first layout that does not fit is timed again with all of them recomputed, before any more layers.
+    meepsquared._sessions.time_steps), a language model's when None. tower: the figures of the vision blocks that
+    train (an meepsquared._checkpointing.TowerFigures). Until a layout fits, a peak over the budget adds vision blocks
+    before layers, as many as the overshoot takes at one block's measured activations, and a step that ran out of
+    memory adds them all.
     """
     import torch
 
@@ -2818,14 +2820,18 @@ def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: i
         if layout_given:
             raise RuntimeError(f"{found}, with the layout given by hand ({layout.text(layer_count)}); checkpoint more "
                                "layers, lower the micro-batch or recipe.max_length, or use method='qlora'")
-        if fitting is None and _checkpointing.tower_blocks(layout, block_count) < block_count:
+        blocks = tower.block_count if tower is not None else 0
+        recomputed = _checkpointing.tower_blocks(layout, blocks)
+        if fitting is None and recomputed < blocks:
             failed = None
-            layout = dataclasses.replace(layout, tower=block_count)
+            more = blocks if ran_out or tower.per_block <= 0 else math.ceil((peak - budget) / tower.per_block)
+            recomputed = min(blocks, recomputed + more)
+            layout = dataclasses.replace(layout, tower=recomputed)
             _checkpointing.set_checkpointed(peft_model, layout)
             peft_model._meepsquared_gradient_checkpointing = layout
             peft_model._meepsquared_checkpointed_layers = layout
             corrected += (("; " if corrected else "")
-                          + f"{found}: {block_count} of {block_count} vision blocks recompute, timed again")
+                          + f"{found}: {recomputed} of {blocks} vision blocks recompute, timed again")
             continue
         if fitting is None and failed >= layer_count:
             raise RuntimeError(f"{found}, with every layer recomputed whole: the micro-batch ({shape.text()}) does "

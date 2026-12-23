@@ -59,7 +59,8 @@ def checked(monkeypatch, tiny_model, peaks, layout, given=False, per_layer=GIB, 
     model._meepsquared_gradient_checkpointing = layout
     shape = _checkpointing.Shape(2, 8)
     result = job_module._timed_steps_fitting(None, model, shape, 1, 3, None, layout, SimpleNamespace(per_layer=per_layer),
-                                             layers, torch.device("cpu"), given, 0, None, blocks)
+                                             layers, torch.device("cpu"), given, 0, None,
+                                             SimpleNamespace(block_count=blocks, per_block=GIB) if blocks else None)
     return result, timed, layers
 
 
@@ -83,15 +84,22 @@ def test_a_peak_over_the_budget_adds_layers_by_the_overshoot_then_looks_for_the_
 
 
 def test_every_vision_block_recomputes_before_more_layers(monkeypatch, tiny_model):
-    # Of 4 vision blocks 1 recomputes: over the budget, the 4 do, then the layers as without them
+    # Of 4 vision blocks of 1 GiB 1 recomputes: 2 GiB over the budget, 2 more do, then the last, then a layer
     (result, layout, corrected), timed, layers = checked(
-        monkeypatch, tiny_model, [12 * GIB, 11 * GIB, 9 * GIB], _checkpointing.Recompute(0, 0, tower=1), blocks=4)
-    assert [(t.whole, t.tower) for t in timed] == [(0, 1), (0, 4), (1, 4)]
-    assert layout == _checkpointing.Recompute(1, 0, tower=4) and "4 of 4 vision blocks recompute" in corrected
-    # Enough with the blocks alone, every layer recomputed already or not
+        monkeypatch, tiny_model, [12 * GIB, 11 * GIB, 11 * GIB, 9 * GIB], _checkpointing.Recompute(0, 0, tower=1),
+        blocks=4)
+    assert [(t.whole, t.tower) for t in timed] == [(0, 1), (0, 3), (0, 4), (1, 4)]
+    assert layout == _checkpointing.Recompute(1, 0, tower=4) and "3 of 4 vision blocks recompute" in corrected
+    # Enough with the blocks alone, every layer recomputed already
     (_, layout, _), timed, layers = checked(
         monkeypatch, tiny_model, [12 * GIB, 9 * GIB], _checkpointing.Recompute(2, 0, tower=0), blocks=4)
-    assert layout == _checkpointing.Recompute(2, 0, tower=4) and len(timed) == 2
+    assert layout == _checkpointing.Recompute(2, 0, tower=2) and len(timed) == 2
+
+
+def test_a_step_out_of_memory_recomputes_every_vision_block(monkeypatch, tiny_model):
+    (_, layout, _), timed, layers = checked(
+        monkeypatch, tiny_model, ["oom", 9 * GIB], _checkpointing.Recompute(0, 0, tower=1), blocks=4)
+    assert layout == _checkpointing.Recompute(0, 0, tower=4) and len(timed) == 2
 
 
 def test_the_fewest_layers_that_fit_are_kept(monkeypatch, tiny_model):
