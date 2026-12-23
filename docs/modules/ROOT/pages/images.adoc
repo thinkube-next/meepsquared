@@ -4,7 +4,7 @@
 _Training a model on conversations with images: its language layers, and its vision layers when you ask for them._
 
 .TL;DR
-Give `m2.TrainingJob` a dataset with an `images` column, or load the model with `m2.MeepVisionModel` and use TRL's `SFTTrainer`. LoRA trains the language layers; `vision_layers=True` trains the vision layers too. Qwen 3.5 and Gemma 4 E4B, in bfloat16 or in 4 bits.
+Give `m2.TrainingJob` a dataset with an `images` column, or load the model with `m2.MeepVisionModel` and use TRL's `SFTTrainer`. LoRA trains the language layers; `vision_layers=True` trains the vision layers too. Qwen 3.5, Gemma 4 E2B and Gemma 4 E4B, in bfloat16 or in 4 bits.
 
 Install the package with its image support: `pip install "meepsquared[vision]"`, and torchvision from the same index as your PyTorch.
 

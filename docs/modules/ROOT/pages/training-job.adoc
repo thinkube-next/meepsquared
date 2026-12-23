@@ -36,16 +36,16 @@ result.save("out")    # the adapter; result.save("out", merged=True) for a 16-bi
 
 | `model` | required | A Hugging Face model id, a local folder, or a model loaded with `MeepLanguageModel.from_pretrained`. A loaded model also needs `tokenizer`, and the method must match how it was loaded.
 | `data` | required | A Hugging Face dataset id, a local `.jsonl`, `.json` or `.parquet` file, or a `datasets.Dataset`.
-| `task` | `"sft"` | `"sft"` (supervised fine-tuning: learn from examples) or `"grpo"` (reinforcement learning: learn from rewards).
+| `task` | `"sft"` | `"sft"` (supervised fine-tuning: learn from examples), `"dpo"` (learn from pairs of a better and a worse answer, see xref:dpo.adoc[DPO]) or `"grpo"` (reinforcement learning: learn from rewards).
 | `method` | `"lora"` | `"lora"` (16-bit weights), `"qlora"` (4-bit weights, less memory) or `"fp8"` (8-bit weights on GPUs of compute capability 8.9 or later).
 | `steps` or `epochs` | one epoch | How long to train. A step is one update of the weights. An epoch is one pass over the data. Give one of them, not both.
 | `rewards` | required for GRPO | The reward functions, as TRL takes them. In YAML, write each one as `module:function` or `file.py:function`.
-| `output` | `<model name>-SFT` | The folder TRL writes checkpoints to. `meepsquared train` also saves the adapter there.
+| `output` | `<model name>-SFT`, `-DPO` or `-GRPO` | The folder TRL writes checkpoints to. `meepsquared train` also saves the adapter there.
 | `split` | `"train"` | The split of a Hugging Face dataset.
 | `report_to` | none | Where the trainer sends each step's metrics, such as `"mlflow"`, or a list of such names. It goes to Transformers' `report_to`. See <<_run_tracking>>.
-| `eval_data` | none | SFT only: evaluation data, in the forms `data` takes, or a `datasets.DatasetDict`. See <<_evaluation>>.
+| `eval_data` | none | SFT and DPO: evaluation data, in the forms `data` takes, or a `datasets.DatasetDict`. See <<_evaluation>>.
 | `eval_split` | `"test"` for a dataset id | The split of `eval_data`. Required for a `DatasetDict`; refused for a file or a `datasets.Dataset`, which have no splits.
-| `eval_share` | none | SFT only: instead of `eval_data`, the share of the training data held out for evaluation, above 0 and at most 0.5. Not with `eval_data`.
+| `eval_share` | none | SFT and DPO: instead of `eval_data`, the share of the training data held out for evaluation, above 0 and at most 0.5. Not with `eval_data`.
 | `eval_every` | about 10 evaluations | The optimizer steps between evaluations.
 | `milestones` | none | SFT only: the share of the planned steps between milestones, above 0 and at most 1. See <<_milestones>>.
 | `milestone_eval` | none | The rows the model answers at each milestone: a `.jsonl` file, a list of mappings or a `datasets.Dataset`. Needs `milestones` and `milestone_scorer`.
@@ -55,13 +55,13 @@ result.save("out")    # the adapter; result.save("out", merged=True) for a 16-bi
 | `overrides` | auto | The hardware choices, see <<_overrides>>.
 |===
 
-The data holds one of three kinds of examples, as TRL reads them:
+For SFT, the data holds one of three kinds of examples, as TRL reads them:
 
 * conversations, in a `messages` column;
 * prompt and completion pairs, in `prompt` and `completion` columns;
 * plain text, in a `text` column.
 
-For SFT, Meep² keeps only the columns of that kind. For GRPO the data needs a `prompt` column; the other columns stay, so that reward functions can read them.
+For SFT, Meep² keeps only the columns of that kind. For DPO the data needs a `chosen` and a `rejected` column, and may have a `prompt` column (see xref:dpo.adoc#_the_data[DPO]). For GRPO the data needs a `prompt` column; the other columns stay, so that reward functions can read them.
 
 For conversations and for prompt and completion pairs, the loss counts the answers only: the model learns to write the answers, not the questions. Plain text has no answers, so every token counts. See <<_the_loss_on_the_answers>>.
 
@@ -87,7 +87,7 @@ The `data checks` line states what Meep² found in the data (see <<_data_checks>
 
 `plan.to_dict()` gives the same as data, for a program or a platform to show. Each decision has its `name`, its `value`, its `reason`, and `by`: `"auto"` or `"user"`. For the user's choices, `auto_value` and `auto_text` say what auto mode would have chosen.
 
-`job.trainer()` returns TRL's `SFTTrainer` or `GRPOTrainer`, set up as `train()` would run it, but not trained. Use it when you want TRL's full control.
+`job.trainer()` returns TRL's `SFTTrainer`, `DPOTrainer` or `GRPOTrainer`, set up as `train()` would run it, but not trained. Use it when you want TRL's full control.
 
 == The result
 
@@ -98,7 +98,7 @@ The `data checks` line states what Meep² found in the data (see <<_data_checks>
 
 == Evaluation
 
-An SFT job can measure its loss on data it does not train on, as it trains. Give one of:
+An SFT or DPO job can measure its loss on data it does not train on, as it trains. Give one of:
 
 * `eval_data`: evaluation data apart, in the forms `data` takes (a dataset id, a file, a `datasets.Dataset`), or a `datasets.DatasetDict`. `eval_split` names its split: `"test"` by default for a dataset id; required for a `DatasetDict`; refused for a file or a `datasets.Dataset`, which have no splits. Its examples must be of the training data's kind.
 * `eval_share`: a share of the training data held out, above 0 and at most 0.5. The held-out rows are the first share of a permutation drawn with the trainer's seed (42), at least one, and at least one row is left to train. They are never trained on. They are held out before the micro-batches are laid out, so the batch measured for the memory is one of the rows trained.
@@ -155,7 +155,7 @@ Measured on Qwen3.6-35B-A3B on a DGX Spark in FP8: vLLM answers 400 FLORES+ sent
 
 == Preprocessing
 
-For SFT, the data is tokenized, checked and cut once, into a folder of Arrow files, and the plan and the training read that folder memory-mapped: they hold no copy of the data in Python objects, which on a GPU that shares the system's memory (xref:unified-memory.adoc[]) would take the memory the training needs, and a dataset of millions of rows is tokenized once. `job.preprocess(cache_dir)` (the command `meepsquared preprocess job.yaml --cache <dir>`) writes `<cache_dir>/<key>/`: `train/` and `eval/` (the tokens as TRL's trainer takes them, with each row's place in the data, its origin kind and its length), `report.json` (the data checks below, the row counts, the held-out share) and `key.json`. It is built on the machine's own disk (`TMPDIR`, else `/tmp`), where its passes write their working files from every core at once, and the result alone is then copied into `cache_dir`, which may be a network volume. It runs in passes over chunks of rows, on the cores the process may use (its CPU affinity within its cgroup's quota), with TRL's own tokenization called without a trainer, so the tokens are exactly the trainer's; a pass keeps per row a length, a few booleans and a 16-byte hash. Its memory does not grow with the dataset.
+For SFT and DPO, the data is tokenized, checked and cut once, into a folder of Arrow files, and the plan and the training read that folder memory-mapped: they hold no copy of the data in Python objects, which on a GPU that shares the system's memory (xref:unified-memory.adoc[]) would take the memory the training needs, and a dataset of millions of rows is tokenized once. `job.preprocess(cache_dir)` (the command `meepsquared preprocess job.yaml --cache <dir>`) writes `<cache_dir>/<key>/`: `train/` and `eval/` (the tokens as TRL's trainer takes them, with each row's place in the data, its origin kind and its length), `report.json` (the data checks below, the row counts, the held-out share) and `key.json`. It is built on the machine's own disk (`TMPDIR`, else `/tmp`), where its passes write their working files from every core at once, and the result alone is then copied into `cache_dir`, which may be a network volume. It runs in passes over chunks of rows, on the cores the process may use (its CPU affinity within its cgroup's quota), with TRL's own tokenization called without a trainer, so the tokens are exactly the trainer's; a pass keeps per row a length, a few booleans and a 16-byte hash. Its memory does not grow with the dataset.
 
 The key is the hash of every input the result depends on: the data (a file by its bytes, a loaded dataset by its rows), the evaluation data, the tokenizer as loaded (its vocabulary and merges, chat template and special tokens), `max_length`, where the loss counts (the answers, the completions, every token, and Meep²'s turn markers), `eval_share` and the seed, and the versions of Meep², TRL, Transformers, tokenizers and datasets. `preprocess` finds a folder made before from the same inputs and says so; it never reuses one of other inputs. A job with `preprocessed=<folder>` reads that folder after checking that its own inputs make the same key, and refuses it otherwise, naming the inputs that differ. A job without `preprocessed` preprocesses first, into `<output>/preprocessed/`, with the same code; on a machine with a GPU that shares the system's memory, preprocess apart, on a machine with cores, and give the folder. A launch of several processes (`torchrun`) needs `preprocessed`: preprocess first, in one process, and give the folder; a process of a launch refuses to preprocess.
 
@@ -227,9 +227,9 @@ Optimizer:: 8-bit AdamW (`adamw_8bit`). It keeps a quarter of AdamW's memory for
 
 Effective batch:: The effective batch is the number of examples in one update of the weights. Meep² takes the smallest that keeps the GPU busy: 8 for models of up to 13 billion parameters, and 16 above. LoRA learns less from large batches (Thinking Machines, "LoRA Without Regret", 2025); QLoRA used 16 up to 13B and 32 to 64 above (Dettmers et al., 2023, table 9). For SFT, `Recipe(tokens_per_update=...)` sets a budget of tokens per update instead. That is an option, off by default until the measurement round decides on it. See <<_the_batch_in_tokens>>.
 
-Learning rate:: 1e-4 for models of up to 13 billion parameters, and 5e-5 from 30 billion. Between the two, 1e-4. At a scaling of 1, published rates for 7B to 13B models are near 1e-4 (QLoRA used 2e-4 at a scaling of 0.25; Thinking Machines, 2025). QLoRA halved the rate from 33B parameters (Dettmers et al., 2023). With a token budget, the rate is scaled to the budget; see <<_the_batch_in_tokens>>. A rate you give is taken as given.
+Learning rate:: 1e-4 for models of up to 13 billion parameters, and 5e-5 from 30 billion. Between the two, 1e-4. At a scaling of 1, published rates for 7B to 13B models are near 1e-4 (QLoRA used 2e-4 at a scaling of 0.25; Thinking Machines, 2025). QLoRA halved the rate from 33B parameters (Dettmers et al., 2023). With a token budget, the rate is scaled to the budget; see <<_the_batch_in_tokens>>. For DPO, 5e-6 (see xref:dpo.adoc#_the_settings[DPO]). A rate you give is taken as given.
 
-Micro-batch and accumulation:: The micro-batch is the number of examples the GPU computes at once. Gradient accumulation adds several micro-batches into one update, so the batch per update stays the same. Meep² first tries the whole batch of one process as one micro-batch. For SFT, Meep² sets the order of the training data and lays out every micro-batch of the training ahead: each epoch shuffles the examples with the trainer's seed (42, Transformers' default) plus the epoch, and cuts them into micro-batches. With several processes, each process gets its share as Accelerate gives it: the micro-batches in turn, one to each process. The steps and epochs are counted as the trainer counts them, with the accumulation. Meep² measures the memory of the largest micro-batch in that layout with every layer checkpointed: with padding-free batches, its examples laid end to end; with padded batches, a row per example, each as long as its longest example. The trainer then trains exactly that layout, so no micro-batch it trains is larger than the one measured. If it does not fit in the free memory, Meep² halves the micro-batch, raises the accumulation, lays out the micro-batches again and measures again. The plan names the batch measured beside the data's longest examples, and the seed on the `order` line. With a token budget, each forward pass holds an equal share of the process's tokens, in as many conversations as fit, and the largest of those groups is measured. GRPO generates its sequences as it trains, so it measures at the bound, the micro-batch by `max_length`.
+Micro-batch and accumulation:: The micro-batch is the number of examples the GPU computes at once. Gradient accumulation adds several micro-batches into one update, so the batch per update stays the same. Meep² first tries the whole batch of one process as one micro-batch. For SFT and DPO, Meep² sets the order of the training data and lays out every micro-batch of the training ahead: each epoch shuffles the examples with the trainer's seed (42, Transformers' default) plus the epoch, and cuts them into micro-batches. With several processes, each process gets its share as Accelerate gives it: the micro-batches in turn, one to each process. The steps and epochs are counted as the trainer counts them, with the accumulation. Meep² measures the memory of the largest micro-batch in that layout with every layer checkpointed: with padding-free batches, its examples laid end to end; with padded batches, a row per example, each as long as its longest example. The trainer then trains exactly that layout, so no micro-batch it trains is larger than the one measured. If it does not fit in the free memory, Meep² halves the micro-batch, raises the accumulation, lays out the micro-batches again and measures again. The plan names the batch measured beside the data's longest examples, and the seed on the `order` line. With a token budget, each forward pass holds an equal share of the process's tokens, in as many conversations as fit, and the largest of those groups is measured. GRPO generates its sequences as it trains, so it measures at the bound, the micro-batch by `max_length`.
 
 Checkpointing:: A layer can keep every activation of its forward pass, recompute its whole forward in the backward pass (keeping only its input), or recompute selectively: keep the outputs of its large products and recompute the cheap operations around them. Recomputing saves memory and costs time. Meep² measures one layer on the batch above: the memory it holds in each of the three ways, and the time of its forward and backward pass in each. It then takes the cheapest layout that fits in the free memory less two things: the gradients and the optimizer's state of the trainable parameters, counted exactly from their number, their dtype and the optimizer (an adapter on every expert of a mixture of experts has hundreds of millions of them), and a margin for the loss, the workspaces and the backward pass's own buffers: 15% of the GPU's memory, or, on a GPU that shares the system's memory, 15% of the memory free for the training. There the GPU's memory is the machine's, much of it held by the operating system, the page cache and other processes, which the allocator's cap already keeps from the training; the free memory is bounded by that cap (see xref:unified-memory.adoc[GPUs that share the system's memory]). The layouts, in order: nothing recomputed; else as few layers recomputed selectively as needed; else every layer selective plus as few recomputed whole as fit, compared on the measured times with the layout without selective recomputation. See xref:sft.adoc#_gradient_checkpointing[Gradient checkpointing].
 
@@ -258,15 +258,16 @@ Kernels and loading:: As `from_pretrained` and `get_peft_model` decide them in a
 | `learning_rate` | The peak learning rate. Taken as given: Meep² does not scale it to the batch.
 | `schedule` | `"constant"` or `"cosine"`.
 | `warmup_steps` | The steps of the warm-up.
-| `effective_batch` | Examples per update of the weights. For GRPO, the number of completions.
+| `effective_batch` | Examples per update of the weights. For DPO, the number of pairs; for GRPO, of completions.
 | `tokens_per_update` | SFT only, off unless set: the batch as a budget of tokens per update instead. `"auto"` measures the largest budget that fits; a number sets it. Each update takes as many conversations as fit it. Give `effective_batch` or `tokens_per_update`, not both. See <<_the_batch_in_tokens>>.
 | `optimizer` | A Transformers optimizer name, such as `"adamw_torch"`.
-| `max_length` | Tokens per example. For GRPO, the prompt and the completion together.
+| `max_length` | Tokens per example. For DPO, the prompt with one of its answers; for GRPO, the prompt and the completion together.
 | `max_grad_norm` | The largest gradient norm; a larger gradient is scaled down to it.
 | `weight_decay` | The weight decay of the optimizer.
 | `experts` | `True` puts LoRA on every routed expert of a mixture of experts too. See <<_lora_on_the_experts>>.
 | `answers_only` | `False` counts the loss on every token of a conversation. See <<_the_loss_on_the_answers>>.
 | `vision_layers` | SFT on data with images only. `True` trains the vision layers too. See xref:images.adoc[Images].
+| `beta` | DPO only: how close the model stays to the one it started from. 0.1, TRL's default.
 | `generations` | GRPO only: the completions generated for each prompt (TRL's `num_generations`).
 | `max_completion_length` | GRPO only: the most tokens of one completion.
 | `temperature`, `top_p`, `top_k` | GRPO only: how the completions are sampled. `top_k=0` sets no limit.
@@ -283,7 +284,7 @@ Kernels and loading:: As `from_pretrained` and `get_peft_model` decide them in a
 
 | `attention` | The attention implementation `from_pretrained` loads, such as `"sdpa"`. Auto mode: FlashAttention 2 where it runs the model, else `"meepsquared_varlen"` (see xref:sft.adoc#_the_attention[The attention]).
 | `liger` | Liger's kernels and fused loss, on or off.
-| `padding_free` | SFT only: examples laid end to end without padding, on or off.
+| `padding_free` | SFT and DPO: examples laid end to end without padding, on or off.
 | `fused_lora` | The fused LoRA kernels, on or off.
 | `compile_layers` | Each decoder layer compiled with `torch.compile`, on or off.
 | `checkpointed_layers` | How many layers are checkpointed.
@@ -396,6 +397,17 @@ Meep² computes each expert's adapter only on the tokens routed to that expert (
 ----
 
 `experts=True` takes no LoRA dropout. A model without expert stacks is refused. See xref:mixture-of-experts.adoc[Mixture of experts].
+
+== DPO
+
+[source,python]
+----
+job = m2.TrainingJob(model="Qwen/Qwen3.5-4B", data="trl-lib/ultrafeedback_binarized", task="dpo", method="qlora",
+                     steps=500, recipe=m2.Recipe(beta=0.1))
+job.train().save("dpo-adapter")
+----
+
+The data holds pairs of answers, and the effective batch counts pairs. See xref:dpo.adoc[DPO].
 
 == GRPO
 

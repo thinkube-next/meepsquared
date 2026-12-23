@@ -1,0 +1,83 @@
+= DPO
+:page-type: concept
+
+_Training on preferences, pairs of a better and a worse answer, with TRL's DPOTrainer on a Meep² model._
+
+.TL;DR
+`m2.TrainingJob(model=..., data=pairs, task="dpo")` trains DPO with TRL's `DPOTrainer`. The data has a `chosen` and a `rejected` answer for each prompt. The loss is TRL's. Meep² packs the answers of a batch without padding, and needs no second copy of the model as the reference. `Recipe(beta=...)` sets how close the model stays to the one it started from.
+
+== Overview
+
+DPO (Direct Preference Optimization) learns from pairs: two answers to one prompt, of which one is preferred. Training raises the probability of the chosen answer against that of the rejected one, compared with a reference: the model as it was before the training. It needs no reward function and generates nothing.
+
+DPO is usually the step after supervised fine-tuning: SFT teaches the model the task, and DPO which of its answers are better.
+
+== A training job
+
+[source,python]
+----
+import meepsquared as m2
+
+job = m2.TrainingJob(model="Qwen/Qwen3.5-4B", data="trl-lib/ultrafeedback_binarized", task="dpo",
+                     method="qlora", steps=500, eval_share=0.01)
+print(job.plan())
+job.train().save("dpo-adapter")
+----
+
+`method` is `"lora"` or `"qlora"`. DPO does not train with `"fp8"`.
+
+== The data
+
+Each row is a pair. Meep² takes the forms TRL takes:
+
+* `prompt`, `chosen` and `rejected` as text;
+* `prompt`, `chosen` and `rejected` as conversations, lists of messages with a `role` and a `content`;
+* `chosen` and `rejected` alone, as two conversations that start with the same messages. What they share is the prompt.
+
+The pairs are tokenized and checked before the training, as for SFT (see xref:training-job.adoc#_preprocessing[Preprocessing]). `max_length` holds the prompt with one answer. A longer answer is cut at its end, and the plan's `data checks` line counts the pairs this happens to; `Recipe(max_cut_share=...)` refuses a training that cuts more. A pair teaches nothing when its prompt leaves an answer no token, or when its two answers are the same. Such a pair is left out, and counted in the plan.
+
+== The settings
+
+* *`beta`* is 0.1, TRL's default. A higher value holds the model closer to the one it started from.
+* *The learning rate* is 5e-6, the rate of the QLoRA DPO recipe in Hugging Face's alignment-handbook. It is much lower than for SFT, as DPO starts from a model that already answers well.
+* *The effective batch* counts pairs. A pair is two sequences, so 8 pairs are 16 sequences in the memory Meep² measures.
+
+Set another with `m2.Recipe(beta=..., learning_rate=..., effective_batch=...)`.
+
+== What to look at
+
+TRL logs these for each step, beside the loss:
+
+* `rewards/margins`: how much further the chosen answers moved up than the rejected ones, measured from the reference. It starts at 0.
+* `rewards/accuracies`: the share of pairs whose chosen answer is ahead.
+* `rewards/chosen` and `rewards/rejected`: how each kind moved. When both fall, the model is moving away from the two answers, not towards the chosen one. A higher `beta` or a lower learning rate holds it back.
+
+The loss starts at 0.693, the value for a model equal to its reference. `eval_data` or `eval_share` gives the same loss on pairs the training does not see (see xref:training-job.adoc#_evaluation[Evaluation]).
+
+A low loss says that the model tells the two answers apart. It does not say that the model writes answers like the chosen ones. Read some answers of the trained model before you use it.
+
+== With your own DPOConfig
+
+[source,python]
+----
+import meepsquared as m2
+from trl import DPOConfig, DPOTrainer
+
+model, tokenizer = m2.MeepLanguageModel.from_pretrained("Qwen/Qwen3.5-4B", max_seq_length=1024, load_in_4bit=True)
+model = m2.MeepLanguageModel.get_peft_model(model, r=16, lora_alpha=16)
+
+trainer = DPOTrainer(
+    model=model, processing_class=tokenizer, train_dataset=pairs,
+    args=DPOConfig(output_dir="out", per_device_train_batch_size=4, learning_rate=5e-6, max_length=1024, bf16=True),
+)
+trainer.train()
+----
+
+Leave `ref_model` out: the reference is the model with its adapter switched off.
+
+== What Meep² sets up
+
+* *Packed batches.* TRL pads every sequence of a batch to the longest one. Meep² takes the padding out, computes the sequences end to end in one row, each apart from the others, and puts the results back where TRL's loss reads them. `Overrides(padding_free=False)`, or `padding_free=False` in the `DPOConfig`, pads them.
+* *The reference.* The reference pass runs the same model with the adapter switched off, so there is no second model in memory. When you train an adapter that was trained before, TRL keeps a frozen copy of the adapter, and that copy is the reference.
+* *Checkpointing.* The layers to recompute are measured on the longest pairs. The reference pass recomputes nothing.
+* *Compiled layers.* Where the layers are compiled, the reference pass runs the same compiled code as the training pass, so that rounding does not differ between the two.

@@ -5,6 +5,7 @@
 ** xref:sft.adoc[LoRA and QLoRA]
 ** xref:images.adoc[Images]
 ** xref:mixture-of-experts.adoc[Mixture of experts]
+** xref:dpo.adoc[DPO]
 ** xref:grpo.adoc[GRPO]
 ** xref:tagging.adoc[Tagging and parsing]
 ** xref:choice.adoc[Choosing among candidates]
