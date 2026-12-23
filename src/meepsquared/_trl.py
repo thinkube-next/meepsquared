@@ -414,8 +414,8 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
             layout = _checkpointing.resolve_auto(
                 model, shape, compiled=getattr(model, "_meepsquared_compile_layers", False),
                 refused=ROPE_KEPT if rope_kept else None, batch=batch,
-                image_tokens=image_tokens and _vision.most_image_tokens(image_tokens,
-                                                                        args.per_device_train_batch_size))
+                image_tokens=image_tokens and _vision.most_image_tokens(
+                    _vision.tower_tokens(trainer.processing_class, image_tokens), args.per_device_train_batch_size))
             model._meepsquared_checkpointed_layers = layout
             if layout.selective:
                 _rope_off_for_selective(args, given)

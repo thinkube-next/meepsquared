@@ -102,18 +102,17 @@ def _gib(n: float) -> str:
     return f"{n / 2**30:.1f} GiB"
 
 
-def shape(model, targets) -> Shape:
+def shape(model, targets, vision: bool = False) -> Shape:
     """The Shape of a model built on the meta device: its linear layers counted apart, LoRA's parameters per rank on
-    the modules whose name ends in one of `targets`. A vision tower stays in 16 bits under every method, so its
-    layers count among the other parameters."""
+    the modules whose name ends in one of `targets`. With `vision`, the model trains on images: its vision tower
+    stays in 16 bits under every method, so its layers count among the other parameters."""
     import torch
 
     from meepsquared import _vision
 
     linear = lora = 0
     output = model.get_output_embeddings()
-    vision = _vision.tower(model)
-    apart = {output} | (set(vision.modules()) if vision is not None else set())
+    apart = {output} | (_vision.outside_4_bits(model) if vision else set())
     for name, module in model.named_modules():
         if isinstance(module, torch.nn.Linear) and module not in apart:
             linear += module.weight.numel()
@@ -133,11 +132,15 @@ def model_shape(model_name: str, targets, trust_remote_code: bool = False, visio
     import torch
     from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
 
+    from meepsquared import _vision
+
     config = AutoConfig.from_pretrained(model_name, trust_remote_code=trust_remote_code)
+    if vision:
+        _vision.check_family(config)
     with torch.device("meta"):
         model = (AutoModelForImageTextToText if vision else AutoModelForCausalLM).from_config(
             config, trust_remote_code=trust_remote_code)
-    return shape(model, targets)
+    return shape(model, targets, vision)
 
 
 def layer_activation_bytes(s: Shape, tokens: int) -> int:
