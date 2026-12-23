@@ -16,23 +16,25 @@ boundaries, runs flash-linear-attention's causal convolution over them, and
 otherwise runs the module's own.
 """
 
+import importlib.util
 import sys
 
 _PATCHED = "_meepsquared_boundaries"
 
 
 def available() -> bool:
-    """flash-linear-attention's kernels import: the gated delta rule and the causal convolution.
+    """Whether flash-linear-attention is installed with its kernels: the gated delta rule and the causal convolution.
 
     The package flash-linear-attention ships them in a second package, fla-core;
-    without it "fla" imports but its kernels do not, and Transformers quietly runs
-    the PyTorch delta rule, which ignores the boundaries.
+    without it "fla" imports but its kernels do not. Installed kernels that do
+    not import are an error, raised here: the model would otherwise train on
+    padded batches without a word on why.
     """
-    try:
-        from fla.modules.conv import causal_conv1d  # noqa: F401
-        from fla.ops.gated_delta_rule import chunk_gated_delta_rule  # noqa: F401
-    except ImportError:
+    if importlib.util.find_spec("fla") is None or importlib.util.find_spec("fla.ops") is None:
         return False
+    from fla.modules.causal_conv1d import causal_conv1d  # noqa: F401
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule  # noqa: F401
+
     return True
 
 
@@ -41,7 +43,7 @@ def _with_boundaries(original):
         cu_seqlens = kwargs.get("cu_seq_lens_q")
         if cu_seqlens is None:
             return original(hidden_states, weight, bias, activation=activation, **kwargs)
-        from fla.modules.conv import causal_conv1d
+        from fla.modules.causal_conv1d import causal_conv1d
 
         # Transformers lays the input out as [batch, channels, time]; fla as [batch, time, channels]
         out, _ = causal_conv1d(hidden_states.transpose(1, 2).contiguous(), weight=weight, bias=bias,

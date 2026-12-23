@@ -14,12 +14,11 @@ import importlib.util
 import pytest
 import torch
 
-from meepsquared import _linear_attention
+from meepsquared import _linear_attention, _varlen
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or importlib.util.find_spec("fla") is None
-    or importlib.util.find_spec("flash_attn") is None,
-    reason="flash-linear-attention and FlashAttention kernels run on a GPU",
+    not torch.cuda.is_available() or importlib.util.find_spec("fla") is None,
+    reason="flash-linear-attention's kernels run on a GPU",
 )
 
 A, B = 9, 7
@@ -36,7 +35,7 @@ def hybrid():
         head_dim=16, linear_key_head_dim=16, linear_value_head_dim=16, linear_num_key_heads=2,
         linear_num_value_heads=4, max_position_embeddings=64, initializer_range=0.5,
     )
-    config._attn_implementation = "flash_attention_2"
+    config._attn_implementation = _varlen.NAME
     model = Qwen3_5ForCausalLM(config).to("cuda", torch.bfloat16)
     _linear_attention.patch(model)
     return model
