@@ -171,6 +171,13 @@ def recompute(setting, total: int) -> Recompute:
     return Recompute(count(setting, total), 0)
 
 
+def tower_blocks(layout: Recompute, total: int) -> int:
+    """How many of the `total` blocks of a vision tower that trains a layout recomputes (see Recompute.tower)."""
+    if layout.tower is None:
+        return total if layout.checkpointed else 0
+    return layout.tower
+
+
 def set_checkpointed(model, checkpointed) -> int:
     """Lay out the layers as `checkpointed` says: a number of layers recomputed whole, or a Recompute. Returns the
     layer count.
@@ -186,9 +193,7 @@ def set_checkpointed(model, checkpointed) -> int:
     layout = checkpointed if isinstance(checkpointed, Recompute) else Recompute(checkpointed, 0)
     all_layers = layers(model)
     blocks = _vision.blocks(model)
-    of_tower = (len(blocks) if layout.checkpointed else 0) if layout.tower is None else layout.tower
-    if not _vision.trains(model):
-        of_tower = 0
+    of_tower = tower_blocks(layout, len(blocks)) if _vision.trains(model) else 0
     if layout.checkpointed > 0 or of_tower > 0:
         base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         base.enable_input_require_grads()

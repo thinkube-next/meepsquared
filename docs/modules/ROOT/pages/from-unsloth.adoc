@@ -93,7 +93,7 @@ What changes:
 | Not offered; convert a 16-bit save with llama.cpp's converter.
 
 | `FastVisionModel`
-| `MeepVisionModel`, for Qwen 3.5, with TRL's `SFTTrainer`; no data collator is given. See xref:images.adoc[Images].
+| `MeepVisionModel`, for Qwen 3.5, with TRL's `SFTTrainer`, or a `TrainingJob`; no data collator is given. See xref:images.adoc[Images].
 
 | `finetune_vision_layers=True`
 | The same, on a model loaded with `MeepVisionModel`. The default is `False`: only the language layers train.

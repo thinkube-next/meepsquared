@@ -15,6 +15,10 @@ inputs make the same key; a folder of another key is never read. The plan and
 the training then hold no copy of the data in Python objects, which matters on
 a GPU that shares the system's memory, and a dataset of millions of rows is
 tokenized once, on a machine with cores to spare.
+
+Data with images keeps its conversations and its images instead of tokens: TRL
+tokenizes them with the images as it trains. What is made ahead is the tokens
+of each row and of its images, and the same checks (see meepsquared._vision).
 """
 
 import dataclasses
@@ -84,9 +88,15 @@ def table_hash(dataset) -> str:
     return hashlib.blake2b(sink.getvalue().to_pybytes(), digest_size=32).hexdigest()
 
 
-def data_identity(data, split: Optional[str], loaded) -> dict:
+def data_identity(data, split: Optional[str], loaded, columns=None) -> dict:
     """What identifies the data: a file by its bytes, a dataset id by the fingerprint of its split as loaded (made
-    from its files), a loaded datasets.Dataset by its rows."""
+    from its files), a loaded datasets.Dataset by its rows. `columns`, given for data with images: a file or a
+    loaded dataset by its rows in them, as it may name image files kept apart."""
+    if columns is not None and not (isinstance(data, (str, os.PathLike)) and not Path(data).exists()):
+        from meepsquared import _data_checks, _vision
+
+        read = [c for c in loaded.column_names if c in columns or c in _data_checks.METADATA]
+        return {"rows": len(loaded), "hash": _vision.rows_hash(loaded, read)}
     if isinstance(data, (str, os.PathLike)) and Path(data).exists():
         path = Path(data)
         return {"file": str(path), "bytes": path.stat().st_size, "hash": file_hash(path)}
@@ -96,18 +106,22 @@ def data_identity(data, split: Optional[str], loaded) -> dict:
 
 
 def tokenizer_identity(tokenizer) -> dict:
-    """The tokenizer as loaded: its backend (vocabulary, merges, normalization), chat template and special tokens."""
-    backend = getattr(tokenizer, "backend_tokenizer", None)
+    """The tokenizer as loaded: its backend (vocabulary, merges, normalization), chat template and special tokens; of
+    a processor, its tokenizer's, and how it sizes images."""
+    images = getattr(tokenizer, "image_processor", None)
+    plain = tokenizer.tokenizer if images is not None else tokenizer
+    backend = getattr(plain, "backend_tokenizer", None)
     if backend is not None:
         vocabulary = text_hash(backend.to_str())
     else:
-        vocabulary = text_hash(json.dumps(sorted(tokenizer.get_vocab().items())))
+        vocabulary = text_hash(json.dumps(sorted(plain.get_vocab().items())))
     template = tokenizer.chat_template
     if template is not None and not isinstance(template, str):
         template = json.dumps(template, sort_keys=True)
     return {"class": type(tokenizer).__name__, "vocabulary": vocabulary,
             "chat_template": text_hash(template) if template is not None else None,
-            "special_tokens": {k: str(v) for k, v in sorted(tokenizer.special_tokens_map.items())}}
+            "special_tokens": {k: str(v) for k, v in sorted(plain.special_tokens_map.items())},
+            **({"image_processor": text_hash(images.to_json_string())} if images is not None else {})}
 
 
 def versions() -> dict:
@@ -269,7 +283,15 @@ def rows_text(named_rows: dict) -> str:
 class Building:
     """One preprocessing being built: its passes, in order, over the training data and the evaluation data."""
 
-    def __init__(self, folder: Path, tokenizer, answer_args: dict, markers, max_length: int, cores: int, say=print):
+    def __init__(self, folder: Path, tokenizer, answer_args: dict, markers, max_length: int, cores: int, say=print,
+                 images: Optional[str] = None):
+        # The column of images, for data with them, and the chat template the training renders it with
+        self.images = images
+        self.template = None
+        if images is not None and answer_args.get("assistant_only_loss"):
+            from meepsquared import _vision
+
+            self.template = _vision.training_template(tokenizer)[0]
         self.folder, self.tokenizer, self.say = folder, tokenizer, say
         self.answer_args, self.max_length, self.cores = answer_args, max_length, cores
         # meepsquared's turn markers as token ids, as its collator reads them (see meepsquared.chat_templates)
@@ -334,9 +356,39 @@ class Building:
             counted = counted.select(sorted(set(range(len(counted))) - set(none)))
         return counted.remove_columns([EMPTY, HAS_LOSS, CUT_LOSS, LONGER]), facts
 
+    def count_images(self, dataset, where_: str) -> tuple:
+        """(the dataset with images, without its rows of no answer, with the tokens of each row and of its images,
+        the facts of the checks). A row longer than max_length is refused: it cannot be cut."""
+        from datasets import List, Value
+
+        from meepsquared import _vision
+
+        lengths, image_tokens = _vision.example_tokens(dataset, self.tokenizer, self.template)
+        _vision.check_lengths(lengths, self.max_length, where_, "recipe.max_length")
+        none = []
+        if any(self.answer_args.values()):
+            texts = dataset.remove_columns(self.images)
+            none = [index for index, row in enumerate(texts) if not _vision.answers(row)]
+        if len(none) == len(dataset):
+            raise ValueError(f"{where_}: no example has a token the loss counts")
+        nothing = {"count": 0, "rows": [], "ids": None}
+        facts = {"rows": len(dataset), "longer": nothing, "answers_cut": nothing, "no_answer": named(dataset, none)}
+        dataset = dataset.add_column(_vision.TOKENS, lengths, feature=Value("int64"))
+        dataset = dataset.add_column(_vision.IMAGE_TOKENS, image_tokens, feature=List(Value("int64")))
+        if none:
+            dataset = dataset.select(sorted(set(range(len(dataset))) - set(none)))
+        return dataset, facts
+
     def hashes(self, dataset, where_: str):
         from meepsquared import _data_checks
 
+        if self.images is not None:
+            from datasets import Value
+
+            from meepsquared import _vision
+
+            return dataset.add_column(HASH, _vision.text_hashes(dataset, self.tokenizer, self.template),
+                                      feature=Value("binary"))
         return _map(dataset, _data_checks.text_hashes, self.folder, f"{where_}: text hashes", self.cores,
                     fn_kwargs={"tokenizer": self.tokenizer})
 
@@ -369,7 +421,7 @@ def preprocess(job, cache_dir, cores: Optional[int] = None, say=print) -> Outcom
 
 
 def _preprocess_here(job, cache_dir, cores: Optional[int], say) -> Outcome:
-    from meepsquared import _unified_memory, job as _job
+    from meepsquared import _unified_memory, _vision, job as _job
     from meepsquared.models import load_tokenizer
 
     if job.task != "sft":
@@ -378,7 +430,10 @@ def _preprocess_here(job, cache_dir, cores: Optional[int], say) -> Outcome:
         cores = _unified_memory.job_cores()
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    tokenizer = job.tokenizer if job.tokenizer is not None else load_tokenizer(job.model)
+    if job.has_images():
+        tokenizer = _processor(job)
+    else:
+        tokenizer = job.tokenizer if job.tokenizer is not None else load_tokenizer(job.model)
     # Built on the machine's own disk (TMPDIR, else /tmp): its passes write gigabytes from every core at once, which
     # a network volume such as the cluster's shared models volume serves slowly enough to stall them. The result
     # alone is then copied beside the cache's other folders, and renamed into place there.
@@ -388,18 +443,26 @@ def _preprocess_here(job, cache_dir, cores: Optional[int], say) -> Outcome:
     try:
         dataset, source = job._dataset(cache_dir=str(building / CACHE_FOLDER))
         kind, columns = _job.data_format(dataset.column_names, "sft")
+        images = _vision.image_column(columns)
+        if images is not None:
+            # Refused here when the column holds something else, such as file names
+            _vision.decoded(dataset, images)
         eval_dataset = eval_source = None
         if job.eval_data is not None:
             eval_dataset, eval_source = job._eval_dataset(cache_dir=str(building / CACHE_FOLDER))
-            eval_kind, _ = _job.data_format(eval_dataset.column_names, "sft")
+            eval_kind, eval_columns = _job.data_format(eval_dataset.column_names, "sft")
             if eval_kind != kind:
                 raise ValueError(f"eval_data holds {eval_kind}, and the training data {kind}; give both alike")
+            if _vision.image_column(eval_columns) != images:
+                raise ValueError(f"eval_data has the columns {eval_columns}, and the training data {columns}; give "
+                                 "both their images in a column of the same name, or neither")
         answer_args = {}
-        markers = job._answers(kind, tokenizer, answer_args, [])
+        markers = job._answers(kind, tokenizer, answer_args, [], images)
         max_length = job.recipe.max_length if job.recipe.max_length is not None else _job.MAX_LENGTH
-        key_inputs = inputs(data_identity(job.data, job.split, dataset),
-                            data_identity(job.eval_data, job.eval_split, eval_dataset) if eval_dataset is not None
-                            else None, tokenizer, kind, answer_args, markers, max_length, job.eval_share)
+        read = columns if images is not None else None
+        key_inputs = inputs(data_identity(job.data, job.split, dataset, read),
+                            data_identity(job.eval_data, job.eval_split, eval_dataset, read)
+                            if eval_dataset is not None else None, tokenizer, kind, answer_args, markers, max_length, job.eval_share)
         key = key_of(key_inputs)
         target = cache_dir / key
         if found(target, key_inputs):
@@ -407,7 +470,7 @@ def _preprocess_here(job, cache_dir, cores: Optional[int], say) -> Outcome:
             say(f"preprocessed data found in {target}: {report['decision']['text']}")
             return Outcome(str(target), key, True, report)
         say(f"preprocessing {len(dataset):,} rows of {source} on {cores} core{'s' if cores != 1 else ''} into {target}")
-        build = Building(building, tokenizer, answer_args, markers, max_length, cores, say)
+        build = Building(building, tokenizer, answer_args, markers, max_length, cores, say, images)
         report = _build(job, build, dataset, eval_dataset, source, eval_source, kind, columns, answer_args)
         with open(building / REPORT_FILE, "w") as f:
             json.dump(report, f, indent=2)
@@ -430,11 +493,26 @@ def _preprocess_here(job, cache_dir, cores: Optional[int], say) -> Outcome:
         shutil.rmtree(copying, ignore_errors=True)
 
 
+def _processor(job):
+    """The processor of a job's model, for data with images: the one given with a loaded model, else its own."""
+    from transformers import AutoConfig, AutoProcessor
+
+    from meepsquared import _vision
+
+    if job.tokenizer is not None:
+        if getattr(job.tokenizer, "image_processor", None) is None:
+            raise ValueError(f"tokenizer: the data has images, which take the model's processor, not a "
+                             f"{type(job.tokenizer).__name__}; MeepVisionModel.from_pretrained returns it")
+        return job.tokenizer
+    _vision.check_family(AutoConfig.from_pretrained(job.model))
+    return AutoProcessor.from_pretrained(job.model)
+
+
 def _build(job, build: Building, dataset, eval_dataset, source: str, eval_source: Optional[str], kind: str,
            columns: list, answer_args: dict) -> dict:
     from trl import SFTConfig
 
-    from meepsquared import _batches, _data_checks
+    from meepsquared import _batches, _data_checks, _vision
 
     checks = _data_checks
     args = SFTConfig(output_dir=str(build.folder / CACHE_FOLDER), max_length=None, use_cpu=True, report_to=[],
@@ -443,9 +521,14 @@ def _build(job, build: Building, dataset, eval_dataset, source: str, eval_source
     def prepared(data, where_: str):
         import numpy as np
 
+        if build.images is not None:
+            # The passes copy the images' files and decode none
+            data = _vision.decoded(data, build.images, decode=False)
         data = data.add_column(INDEX, np.arange(len(data)))
         data = build.kinds(data, where_)
         data = data.select_columns([c for c in data.column_names if c in columns or c in (INDEX, KIND, checks.ROW)])
+        if build.images is not None:
+            return build.count_images(data, where_)
         data, dropped = build.tokenize(data, where_, args)
         return build.facts(data, where_, dropped)
 
@@ -498,9 +581,13 @@ def _build(job, build: Building, dataset, eval_dataset, source: str, eval_source
              "eval_no_answer": ({"count": eval_facts["no_answer"]["count"], "rows": eval_facts["no_answer"]["rows"]}
                                 if eval_facts else None),
              "overlap": 0 if eval_prepared is not None else None, "synthetic_share": synthetic_share}
-    text = (f"{facts['rows']:,} rows render; {facts['longer']['count']:,} longer than {build.max_length} tokens, "
-            f"{facts['answers_cut']['count']:,} of them with answer tokens cut; {facts['no_answer']['count']:,} "
-            "without answer tokens, left out")
+    if build.images is not None:
+        fitting = f"none longer than {build.max_length} tokens, images counted"
+    else:
+        fitting = (f"{facts['longer']['count']:,} longer than {build.max_length} tokens, "
+                   f"{facts['answers_cut']['count']:,} of them with answer tokens cut")
+    text = (f"{facts['rows']:,} rows render; {fitting}; {facts['no_answer']['count']:,} without answer tokens, "
+            "left out")
     if eval_facts is not None and eval_facts["no_answer"]["count"]:
         text += f" (and {eval_facts['no_answer']['count']:,} of the evaluation data)"
     if eval_prepared is not None:
@@ -514,24 +601,32 @@ def _build(job, build: Building, dataset, eval_dataset, source: str, eval_source
                                                        if job.recipe.max_cut_share is not None else
                                                        "; Recipe(max_cut_share=...) refuses more than a share")
               + "; a row of no answer token trains nothing" + "".join(f"; {part}" for part in named_parts))
-    train = build.cut(train, "data")
-    _save(train, build.folder / TRAIN_FOLDER)
-    if eval_prepared is not None:
-        _save(build.cut(eval_prepared, "eval_data"), build.folder / EVAL_FOLDER)
+    if build.images is not None:
+        reason = ("an example with images is not cut, and one longer than recipe.max_length is refused; a row of no "
+                  "answer trains nothing" + "".join(f"; {part}" for part in named_parts))
+        _save(train, build.folder / TRAIN_FOLDER, columns)
+        if eval_prepared is not None:
+            _save(eval_prepared, build.folder / EVAL_FOLDER, columns)
+    else:
+        train = build.cut(train, "data")
+        _save(train, build.folder / TRAIN_FOLDER)
+        if eval_prepared is not None:
+            _save(build.cut(eval_prepared, "eval_data"), build.folder / EVAL_FOLDER)
     return {"decision": {"name": "data_checks", "label": "data checks", "value": value, "text": text,
                          "reason": reason},
             "kind": kind, "columns": columns, "rows": facts["rows"], "trained_rows": len(train),
             "eval_rows": len(eval_prepared) if eval_prepared is not None else None, "held": held,
-            "has_kinds": has_kinds, "seed": SEED, "source": source, "eval_source": eval_source}
+            "has_kinds": has_kinds, "seed": SEED, "source": source, "eval_source": eval_source,
+            **({"images": build.images} if build.images is not None else {})}
 
 
-def _save(dataset, folder: Path) -> None:
-    """The tokens and the facts kept beside them; the text columns, the passes' own and the _row ids (metadata read
-    for the checks' messages) are not written."""
+def _save(dataset, folder: Path, columns=()) -> None:
+    """The tokens and the facts kept beside them; the text columns but those in `columns`, the passes' own and the
+    _row ids (metadata read for the checks' messages) are not written."""
     from meepsquared import _data_checks
 
     kept = [c for c in dataset.column_names
-            if c not in TEXT_COLUMNS and c not in PASS_COLUMNS and c != _data_checks.ROW]
+            if (c in columns or c not in TEXT_COLUMNS) and c not in PASS_COLUMNS and c != _data_checks.ROW]
     # In this process: datasets' save_to_disk starts its pool of worker processes (for any num_proc, 1 too) by
     # spawning them, and a spawned worker runs the caller's script again from its start
     dataset.select_columns(kept).save_to_disk(str(folder))

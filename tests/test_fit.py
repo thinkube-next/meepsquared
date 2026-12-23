@@ -161,6 +161,7 @@ def short_of_memory(monkeypatch):
     monkeypatch.setattr(_unified_memory, "available_memory", lambda: 8 * GIB)
     monkeypatch.setattr(_checkpointing, "margin", lambda device, free, total: GIB)
     monkeypatch.setattr(_fit, "model_shape", lambda name, targets, trust_remote_code=False: EIGHT_B)
+    monkeypatch.setattr(TrainingJob, "has_images", lambda self: False)
     monkeypatch.setattr(_managed, "install", install)
     monkeypatch.setattr(_managed, "integrated", lambda device: state.shared)
     return state

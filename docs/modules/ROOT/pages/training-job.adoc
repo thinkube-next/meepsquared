@@ -266,6 +266,7 @@ Kernels and loading:: As `from_pretrained` and `get_peft_model` decide them in a
 | `weight_decay` | The weight decay of the optimizer.
 | `experts` | `True` puts LoRA on every routed expert of a mixture of experts too. See <<_lora_on_the_experts>>.
 | `answers_only` | `False` counts the loss on every token of a conversation. See <<_the_loss_on_the_answers>>.
+| `vision_layers` | SFT on data with images only. `True` trains the vision layers too. See xref:images.adoc[Images].
 | `generations` | GRPO only: the completions generated for each prompt (TRL's `num_generations`).
 | `max_completion_length` | GRPO only: the most tokens of one completion.
 | `temperature`, `top_p`, `top_k` | GRPO only: how the completions are sampled. `top_k=0` sets no limit.

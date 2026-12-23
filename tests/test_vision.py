@@ -338,3 +338,185 @@ def test_other_families_are_refused():
 
     with pytest.raises(NotImplementedError, match="qwen3_5"):
         _vision.check_family(LlamaConfig())
+
+
+MARKED = (
+    "{% for m in messages %}<|im_start|>{{ m['role'] }}\n"
+    "{% if m['role'] == 'assistant' %}{% generation %}{% for part in m['content'] %}{{ part['text'] }}{% endfor %}"
+    "<|im_end|>{% endgeneration %}\n{% else %}{% for part in m['content'] %}{% if part['type'] == 'image' %}"
+    "<|vision_start|><|image_pad|><|vision_end|>{% else %}{{ part['text'] }}{% endif %}{% endfor %}<|im_end|>\n"
+    "{% endif %}{% endfor %}"
+)
+
+
+def make_job(model, processor, data, output, recipe=None, overrides=None, **fields):
+    from meepsquared import Overrides, Recipe, TrainingJob
+
+    processor.chat_template = processor.tokenizer.chat_template = MARKED
+    return TrainingJob(model=model, tokenizer=processor, data=data, output=str(output), report_to="none",
+                       recipe=Recipe(**{"effective_batch": 2, "optimizer": "adamw_torch", "max_length": 256,
+                                        "learning_rate": 0.1, "warmup_steps": 0, **(recipe or {})}),
+                       overrides=Overrides(**{"micro_batch": 2, "checkpointed_layers": 0, **(overrides or {})}),
+                       **{"steps": 2, **fields})
+
+
+def test_a_job_trains_on_images(model, processor, data, tmp_path):
+    job = make_job(model, processor, data, tmp_path, timed_steps=1)
+    plan = job.plan()
+    assert plan["data"].text == "a datasets.Dataset: 4 rows of conversations (messages) with images"
+    assert "none longer than 256 tokens" in plan["data_checks"].text
+    assert plan["vision_layers"].value is False and plan["padding_free"].value is False
+    assert plan.seconds_per_step > 0
+    assert job.trainer().data_collator.max_length is None
+    before = {name: p.detach().clone() for name, p in job.trainer().model.named_parameters()}
+    result = job.train()
+    changed = {name for name, p in job.trainer().model.named_parameters() if not torch.equal(p, before[name])}
+    assert result.steps == 2 and changed and not any("visual" in name for name in changed)
+    result.save(tmp_path / "adapter")
+    assert (tmp_path / "adapter" / "adapter_config.json").exists()
+
+
+def test_a_job_counts_the_loss_on_the_answers_only(model, processor, data, tmp_path):
+    job = make_job(model, processor, data, tmp_path)
+    assert "assistant-only loss" in job.plan()["answers_only"].text
+    trainer = job.trainer()
+    rows = trainer.train_dataset
+    for index in range(len(rows)):
+        labels = trainer.data_collator([rows[index]])["labels"][0]
+        read = processor.tokenizer.decode(labels[labels != -100])
+        assert read.split() == rows[index]["messages"][1]["content"].split() + ["<|im_end|>"]
+
+
+def test_a_job_trains_the_vision_layers(model, processor, data, tmp_path):
+    job = make_job(model, processor, data.select([0, 1, 3]), tmp_path, recipe={"vision_layers": True}, timed_steps=1)
+    plan = job.plan()
+    assert plan["vision_layers"].value is True and plan["vision_blocks"].text == "0 of 2 vision blocks recompute"
+    before = {name: p.detach().clone() for name, p in job.trainer().model.named_parameters()}
+    job.train()
+    changed = {name for name, p in job.trainer().model.named_parameters() if not torch.equal(p, before[name])}
+    assert any("visual" in name for name in changed) and any("language_model" in name for name in changed)
+
+
+def test_a_job_lays_out_the_vision_blocks_with_the_layers(model, processor, data, tmp_path, monkeypatch):
+    from meepsquared import job as job_module
+
+    times = {"none": 0.030, "whole": 0.040}
+    measured = []
+
+    def measure_tower(peft, tokens):
+        measured.append(tokens)
+        return _checkpointing.TowerFigures(sum(tokens), GIB, GIB, {"none": 0.010, "whole": 0.014}, 2)
+
+    monkeypatch.setattr(_checkpointing, "measure_tower", measure_tower)
+    monkeypatch.setattr(job_module, "_measure", lambda peft, shape: (0, GIB, 6.5 * GIB, 16 * GIB))
+    monkeypatch.setattr(job_module, "_measure_figures",
+                        lambda peft, shape, *_: _checkpointing.Figures(shape, 0, GIB, None, times, 2))
+    monkeypatch.setattr(_checkpointing, "margin", lambda device, free, total: 2 * GIB)
+    monkeypatch.setattr(_checkpointing, "trainable_bytes", lambda peft, optimizer: 0)
+    job = make_job(model, processor, data.select([0, 1, 3]), tmp_path, recipe={"vision_layers": True},
+                   overrides={"micro_batch": None, "checkpointed_layers": None})
+    plan = job.plan()
+    # 4.5 GiB beyond the margin, 1 held by the tower at least: 3 of the 4 GiB of layers and blocks are kept
+    assert plan["checkpointed_layers"].value == 0 and plan["vision_blocks"].value == 1
+    assert [b.gradient_checkpointing for b in _vision.blocks(job.trainer().model)] == [True, False]
+    trained = job.trainer()._meepsquared_layout.trained
+    assert sum(measured[0]) == max(sum(sum([[6], [8, 1], [4]][i]) for i in batch) for batch in trained)
+
+
+def test_a_job_evaluates_on_images(model, processor, data, tmp_path):
+    job = make_job(model, processor, data, tmp_path, eval_share=0.25, eval_every=1, timed_steps=1)
+    assert "1 of them held out" in job.plan()["data"].text
+    assert [e["step"] for e in job.train().evaluations] == [1, 2]
+
+
+def test_a_job_on_prompt_and_completion_pairs_with_images(model, processor, data, tmp_path):
+    pairs = data.map(lambda row: {"prompt": row["messages"][:1], "completion": row["messages"][1:]},
+                     remove_columns=["messages"])
+    job = make_job(model, processor, pairs, tmp_path, steps=1, timed_steps=1)
+    assert "completion-only loss" in job.plan()["answers_only"].text
+    assert job.train().steps == 1
+
+
+def test_a_job_reads_images_from_parquet_and_finds_its_preprocessing_again(model, processor, data, tmp_path):
+    data.to_parquet(tmp_path / "data.parquet")
+    first = make_job(model, processor, str(tmp_path / "data.parquet"), tmp_path / "a").preprocess(tmp_path / "cache")
+    job = make_job(model, processor, str(tmp_path / "data.parquet"), tmp_path / "b", preprocessed=first.folder)
+    assert first.report["images"] == "images" and job.has_images()
+    assert make_job(model, processor, str(tmp_path / "data.parquet"), tmp_path / "c").preprocess(
+        tmp_path / "cache").found
+    job.plan()
+    assert job.trainer().train_dataset[0]["images"][0].size == (64, 96)
+
+
+def test_the_preprocessing_s_key_follows_the_content_of_image_files(tmp_path):
+    def named(color):
+        Pictures.new("RGB", (32, 32), color).save(tmp_path / "picture.png")
+        rows = Dataset.from_dict({"image": [str(tmp_path / "picture.png")], "text": ["the hare"]})
+        return _vision.rows_hash(rows.cast_column("image", Image()), ["image", "text"])
+
+    assert named("red") == named("red") != named("blue")
+
+
+def test_an_evaluation_example_is_the_same_by_its_text_and_its_images(model, processor, data, tmp_path):
+    job = make_job(model, processor, data, tmp_path / "a", eval_data=data.select([1]))
+    with pytest.raises(ValueError, match="evaluation row 0 is training row 1"):
+        job.preprocess(tmp_path / "cache")
+    # The same words about another image
+    other = Dataset.from_list([{"images": [picture(64, 96, "green")], "messages": data[0]["messages"]}],
+                              features=data.features)
+    make_job(model, processor, data, tmp_path / "b", eval_data=other).preprocess(tmp_path / "cache")
+
+
+def test_a_row_without_an_answer_is_left_out_of_a_job_on_images(model, processor, data, tmp_path):
+    silent = data.map(lambda row, i: {"messages": row["messages"][:1] if i == 2 else row["messages"]},
+                      with_indices=True)
+    report = make_job(model, processor, silent, tmp_path).preprocess(tmp_path / "cache").report
+    assert report["trained_rows"] == 3 and report["decision"]["value"]["no_answer"] == {"count": 1, "rows": [2]}
+
+
+@pytest.mark.parametrize("fields, message", [
+    ({"recipe": {"max_length": 20}}, "longer than 20 tokens.*raise recipe.max_length"),
+    ({"recipe": {"effective_batch": None, "tokens_per_update": 512}}, "batched by examples"),
+    ({"overrides": {"padding_free": True}}, "are padded"),
+    ({"method": "fp8"}, "'lora' or 'qlora'"),
+    ({"milestones": 0.5, "milestone_eval": "rows.jsonl", "milestone_scorer": "json:dumps"}, "questions of text"),
+])
+def test_what_a_job_on_images_refuses(model, processor, data, tmp_path, fields, message):
+    with pytest.raises((ValueError, NotImplementedError), match=message):
+        make_job(model, processor, data, tmp_path, **fields).plan()
+
+
+def test_a_job_on_images_needs_the_vision_tower_and_the_processor(model, tiny_model, processor, data, tmp_path):
+    with pytest.raises(ValueError, match="without its vision tower"):
+        make_job(tiny_model, processor, data, tmp_path).plan()
+    job = make_job(model, processor, data, tmp_path)
+    job.tokenizer = processor.tokenizer
+    with pytest.raises(ValueError, match="take the model's processor"):
+        job.plan()
+    with pytest.raises(ValueError, match="no column of images"):
+        make_job(model, processor, data.remove_columns("images"), tmp_path, recipe={"vision_layers": True}).plan()
+    names = data.remove_columns("images").add_column("images", ["a.png"] * 4)
+    with pytest.raises(ValueError, match="not images"):
+        make_job(model, processor, names, tmp_path).plan()
+
+
+def test_the_batch_timed_holds_the_most_images_at_the_longest_length(model, processor, data, tmp_path):
+    lengths, tokens = _vision.example_tokens(data, processor)
+    batches = [[0, 2], [1, 3]]
+    shapes = _checkpointing.batch_shapes(batches, lengths, False)
+    largest = _checkpointing.Shape(2, max(s.length for s in shapes) + 5)
+    batch = _vision.timed_batch(data, batches, shapes, largest, tokens, bound=True)
+    assert batch.indices == (1, 3) and batch.tokens == largest.tokens
+    collator = trainer(adapted(model), processor, data, tmp_path).data_collator
+    inputs = batch.inputs(collator, "cpu")
+    assert inputs["input_ids"].shape == inputs["labels"].shape == (2, largest.length)
+    assert (inputs["labels"][:, -5:] == -100).all() and (inputs["attention_mask"][:, -5:] == 0).all()
+    assert model(**inputs).loss.isfinite()
+
+
+def test_a_vision_tower_is_estimated_in_16_bits(model):
+    from meepsquared import _fit
+
+    shape = _fit.shape(model, ["q_proj"])
+    tower = sum(p.numel() for p in _vision.tower(model).parameters())
+    assert shape.other >= tower and shape.linear + shape.other == sum(p.numel() for p in model.parameters())
