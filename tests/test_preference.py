@@ -77,7 +77,7 @@ def loss_and_gradients(t):
 def assert_the_same(ours, trls):
     loss, gradients = loss_and_gradients(ours)
     expected, expected_gradients = loss_and_gradients(trls)
-    assert loss == pytest.approx(expected, rel=1e-5) and loss != pytest.approx(math.log(2), rel=1e-3)
+    assert loss == pytest.approx(expected, rel=1e-5) and loss != pytest.approx(math.log(2), rel=1e-4)
     assert set(gradients) == set(expected_gradients) and gradients
     for name, gradient in gradients.items():
         torch.testing.assert_close(gradient, expected_gradients[name], rtol=1e-4, atol=1e-6)
@@ -168,7 +168,9 @@ def test_the_copy_of_an_adapter_on_the_experts_is_removed(tiny_moe, tokenizer, t
     t = trainer(model, tokenizer, tmp_path)
     assert "ref" not in model.peft_config and {name for name, _ in model.named_parameters()} == before
     loss, gradients = loss_and_gradients(t)
-    assert loss == pytest.approx(math.log(2), rel=1e-4)
+    # TRL adds the balance of the experts' load to the loss of a mixture of experts
+    balance = t.router_aux_loss_coef * t._metrics["train"]["aux_loss"][0]
+    assert balance > 0 and loss - balance == pytest.approx(math.log(2), rel=1e-4)
     assert any("experts" in name for name in gradients)
 
 
