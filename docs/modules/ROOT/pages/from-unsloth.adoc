@@ -96,7 +96,7 @@ What changes:
 | `MeepVisionModel`, for Qwen 3.5, with TRL's `SFTTrainer`; no data collator is given. See xref:images.adoc[Images].
 
 | `finetune_vision_layers=True`
-| Refused: LoRA trains the language layers, and the vision layers stay frozen.
+| The same, on a model loaded with `MeepVisionModel`. The default is `False`: only the language layers train.
 
 | LoRA on MoE experts by the target modules alone
 | Name the expert stacks with `target_parameters`; see xref:mixture-of-experts.adoc[Mixture of experts].

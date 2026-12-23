@@ -1,12 +1,20 @@
 # Copyright Alejandro Martínez Corriá and the Thinkube contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Training on images with the vision tower frozen: LoRA on the language model, which reads the tower's features.
+"""Training on images: LoRA on the language model, which reads the vision tower's features, and, when asked, on the
+tower's own blocks.
 
-The tower runs without gradients. Transformers' enable_input_require_grads,
-which gradient checkpointing needs, also makes the tower's own input require
-gradients, so a frozen tower would keep its activations and run a backward
-pass that updates nothing; frozen() keeps it out of the graph.
+A frozen tower runs without gradients. Transformers'
+enable_input_require_grads, which gradient checkpointing needs, also makes the
+tower's own input require gradients, so a frozen tower would keep its
+activations and run a backward pass that updates nothing;
+without_gradients_while_frozen() keeps it out of the graph.
+
+A tower that trains keeps its activations until the backward pass reaches it,
+which is after the language model's: both are held at the end of the forward
+pass. Its blocks are measured as the language model's layers are, on the
+images of the micro-batch with the most image tokens, and the two layouts are
+chosen together (see meepsquared._checkpointing.choose_with_tower).
 
 An image is one placeholder in the rendered conversation, and as many tokens
 as the processor gives it in the sequence the model reads. The language
@@ -20,6 +28,7 @@ answer, so an example longer than the model's max_seq_length is refused.
 """
 
 import functools
+import heapq
 import io
 
 import torch
@@ -27,6 +36,9 @@ import torch
 # The families whose processor, positions and weight names are tested; their processors expand one placeholder per image
 FAMILIES = ("qwen3_5",)
 IMAGE_COLUMNS = ("image", "images")
+# The linear layers of a tower's block, by the end of their names
+ATTENTION_ENDS = (".attn.qkv", ".attn.proj")
+MLP_ENDS = (".mlp.linear_fc1", ".mlp.linear_fc2")
 _BATCH = 1000
 
 
@@ -41,17 +53,63 @@ def image_column(columns):
     return next((name for name in IMAGE_COLUMNS if name in (columns or ())), None)
 
 
-def frozen(model) -> None:
-    """The images' features computed without gradients, from now on."""
+def tower(model):
+    """The vision tower of a model loaded with one, a PEFT model or not; None without."""
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    return getattr(getattr(base, "base_model", None), "visual", None)
+
+
+def blocks(model) -> list:
+    """The tower's checkpointable blocks, in order; none without a tower."""
+    vision = tower(model)
+    return [] if vision is None else list(vision.blocks)
+
+
+def trains(model) -> bool:
+    """Whether a parameter of the model's vision tower trains."""
+    vision = tower(model)
+    return vision is not None and any(p.requires_grad for p in vision.parameters())
+
+
+def targets(model, attention: bool, mlp: bool) -> list:
+    """The full names of the tower's linear layers that LoRA trains: its blocks' attention and MLP. The merger, which
+    turns the tower's features into the language model's tokens, stays as it is."""
+    vision = tower(model)
+    ends = (ATTENTION_ENDS if attention else ()) + (MLP_ENDS if mlp else ())
+    prefix = next(name for name, module in model.named_modules() if module is vision)
+    return [f"{prefix}.{name}" for name, module in vision.named_modules()
+            if isinstance(module, torch.nn.Linear) and name.startswith("blocks.") and name.endswith(ends)]
+
+
+def without_gradients_while_frozen(model) -> None:
+    """From now on, the images' features computed without gradients unless a parameter of the tower trains."""
     holder = model.base_model
     compute = holder.get_image_features
 
     @functools.wraps(compute)
-    def without_gradients(*args, **kwargs):
-        with torch.no_grad():
+    def computed(*args, **kwargs):
+        with torch.set_grad_enabled(torch.is_grad_enabled() and trains(model)):
             return compute(*args, **kwargs)
 
-    holder.get_image_features = without_gradients
+    holder.get_image_features = computed
+
+
+def tower_inputs(vision, image_tokens) -> dict:
+    """What the tower reads for images of so many tokens each, blank. Its memory and time follow from the patches of
+    each image, not from their arrangement, so an image is a strip one token high."""
+    config = vision.config
+    merge = config.spatial_merge_size
+    parameter = next(vision.parameters())
+    grid = torch.tensor([[1, merge, merge * n] for n in image_tokens], device=parameter.device)
+    values = config.in_channels * config.temporal_patch_size * config.patch_size**2
+    return {"hidden_states": torch.zeros(sum(image_tokens) * merge**2, values, dtype=parameter.dtype,
+                                         device=parameter.device), "grid_thw": grid}
+
+
+def most_image_tokens(image_tokens, micro: int) -> tuple:
+    """The tokens of each image in the `micro` examples with the most image tokens: the most the tower reads in one
+    micro-batch, whatever the order of the data."""
+    return tuple(n for held in heapq.nlargest(micro, image_tokens, key=sum) for n in held)
 
 
 def _size(image: dict) -> tuple:
@@ -99,20 +157,27 @@ def _rendered(row: dict, count: int, processor, chat_template) -> list:
 
 def example_lengths(dataset, processor, chat_template=None) -> list:
     """The tokens of every example as the model reads it, its images' tokens counted."""
+    return example_tokens(dataset, processor, chat_template)[0]
+
+
+def example_tokens(dataset, processor, chat_template=None) -> tuple:
+    """(lengths, image tokens): the tokens of every example as the model reads it, and those of each of its images."""
     column = image_column(dataset.column_names)
     stored = _undecoded(dataset, column)
-    lengths = []
+    lengths, image_tokens = [], []
     for start in range(0, len(stored), _BATCH):
         rows = [stored[i] for i in range(start, min(start + _BATCH, len(stored)))]
         images = [([row[column]] if isinstance(row[column], dict) else row[column] or []) for row in rows]
         sizes = [_size(image) for held in images for image in held]
         tokens = iter(processor._get_num_multimodal_tokens(image_sizes=sizes)["num_image_tokens"] if sizes else [])
+        of_images = [[next(tokens) for _ in held] for held in images]
         texts = [_rendered(row, len(held), processor, chat_template) for row, held in zip(rows, images)]
         ids = iter(processor.tokenizer([text for parts in texts for text in parts],
                                        add_special_tokens=False)["input_ids"])
-        lengths.extend(sum(len(next(ids)) for _ in parts) + sum(next(tokens) - 1 for _ in held)
-                       for parts, held in zip(texts, images))
-    return lengths
+        lengths.extend(sum(len(next(ids)) for _ in parts) + sum(n - 1 for n in held)
+                       for parts, held in zip(texts, of_images))
+        image_tokens.extend(of_images)
+    return lengths, image_tokens
 
 
 def check_lengths(lengths, max_length: int, name: str) -> None:

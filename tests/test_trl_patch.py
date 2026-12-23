@@ -54,7 +54,7 @@ def auto_trainer(model, tokenizer, tmp_path, monkeypatch, layout, **config):
 
     calls = []
 
-    def resolve_auto(model, shape, compiled=False, refused=None, batch=None):
+    def resolve_auto(model, shape, compiled=False, refused=None, batch=None, image_tokens=None):
         calls.append({"compiled": compiled, "refused": refused})
         _checkpointing.set_checkpointed(model, layout)
         return layout

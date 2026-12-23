@@ -131,7 +131,7 @@ def test_fast_model_chooses_targets_by_kind(tiny_model):
 
 
 def test_fast_model_refuses_vision_layers_and_empty_choices(tiny_model):
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError, match="MeepVisionModel"):
         MeepModel.get_peft_model(tiny_model, finetune_vision_layers=True)
     with pytest.raises(ValueError):
         MeepModel.get_peft_model(tiny_model, finetune_attention_modules=False, finetune_mlp_modules=False)

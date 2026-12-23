@@ -1,10 +1,10 @@
 = Images
 :page-type: concept
 
-_Training a model on conversations with images, and what stays frozen._
+_Training a model on conversations with images: its language layers, and its vision layers when you ask for them._
 
 .TL;DR
-Load the model with `m2.MeepVisionModel` and train with TRL's `SFTTrainer` on a dataset with an `images` column. LoRA trains the language layers; the vision layers stay frozen. Qwen 3.5 only, in bfloat16 or in 4 bits.
+Load the model with `m2.MeepVisionModel` and train with TRL's `SFTTrainer` on a dataset with an `images` column. LoRA trains the language layers; `finetune_vision_layers=True` trains the vision layers too. Qwen 3.5 only, in bfloat16 or in 4 bits.
 
 == A training
 
@@ -32,19 +32,33 @@ Each row of the dataset holds its images in a column named `images` (a list) or 
 
 `TrainingJob` does not take images; use the trainer as above.
 
+== Training the vision layers
+
+The vision layers turn an image into features; the language layers read the features and write the answer. By default only the language layers train. That is enough when the model already sees what matters in your images, and the answers are what is new.
+
+When your images differ from ordinary photos and documents, such as medical scans or satellite images, train the vision layers too:
+
+[source,python]
+----
+model = m2.MeepVisionModel.get_peft_model(model, r=16, lora_alpha=16, finetune_vision_layers=True)
+----
+
+LoRA then trains the attention and the MLP of each vision block as well; `finetune_attention_modules` and `finetune_mlp_modules` choose between them, for both parts of the model. The merger, which joins the two parts, is not trained. `finetune_language_layers=False` trains the vision layers alone. New words and new answer formats are then learned slowly, as they belong to the language layers.
+
+Training the vision layers takes more memory and time. The training data must have images. With several processes, every example must have one.
+
 == Length
 
 An image takes as many tokens as the processor gives it: more for a larger image. An example is never cut, because a cut could fall inside an image or remove the answer. When the trainer is built, Meep² computes the length of each example, images included, and refuses the data if one is longer than `max_length` in the config, or `max_seq_length` of the model when the config gives none. The error names the first such rows. Make the images smaller, or raise the limit.
 
 == Memory
 
-With `use_gradient_checkpointing="auto"`, the default, Meep² measures a layer on a batch as long as the longest examples, image tokens included, and recomputes only as many layers as the free memory requires. The vision layers run without gradients and keep nothing for the backward pass.
+With `use_gradient_checkpointing="auto"`, the default, Meep² measures a layer on a batch as long as the longest examples, image tokens included, and recomputes only as many layers as the free memory requires. Frozen vision layers run without gradients and keep nothing for the backward pass. When they train, Meep² measures one vision block too, on the largest images a micro-batch can hold, and chooses how many vision blocks and how many language layers to recompute: the pair with the lowest measured time that fits.
 
 Batches with images are padded: padding-free batches and packing are for text.
 
 == What is refused
 
 * Model types other than Qwen 3.5.
-* `finetune_vision_layers=True`.
 * The FP8 and NVFP4 methods, and weights shared with vLLM.
 * GRPO on images, and streamed datasets with images.
