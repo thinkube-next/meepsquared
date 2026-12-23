@@ -407,7 +407,8 @@ def test_a_job_lays_out_the_vision_blocks_with_the_layers(model, processor, data
         measured.append(tokens)
         return _checkpointing.TowerFigures(sum(tokens), GIB, GIB, {"none": 0.010, "whole": 0.014}, 2)
 
-    monkeypatch.setattr(job_module, "_measure", lambda peft, shape: (0, GIB, 6 * GIB, 16 * GIB))
+    monkeypatch.setattr(_checkpointing, "measure_tower", measure_tower)
+    monkeypatch.setattr(job_module, "_measure", lambda peft, shape: (0, GIB, 6.5 * GIB, 16 * GIB))
     monkeypatch.setattr(job_module, "_measure_figures",
                         lambda peft, shape, *_: _checkpointing.Figures(shape, 0, GIB, None, times, 2))
     monkeypatch.setattr(_checkpointing, "margin", lambda device, free, total: 2 * GIB)
@@ -415,7 +416,7 @@ def test_a_job_lays_out_the_vision_blocks_with_the_layers(model, processor, data
     job = make_job(model, processor, data.select([0, 1, 3]), tmp_path, recipe={"vision_layers": True},
                    overrides={"micro_batch": None, "checkpointed_layers": None})
     plan = job.plan()
-    # 4 GiB beyond the margin, 1 held by the tower at least: 3 of the 4 GiB of layers and blocks are kept
+    # 4.5 GiB beyond the margin, 1 held by the tower at least: 3 of the 4 GiB of layers and blocks are kept
     assert plan["checkpointed_layers"].value == 0 and plan["vision_blocks"].value == 1
     assert [b.gradient_checkpointing for b in _vision.blocks(job.trainer().model)] == [True, False]
     trained = job.trainer()._meepsquared_layout.trained
