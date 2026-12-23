@@ -13,7 +13,7 @@ from peft import LoraConfig, get_peft_model
 from trl import DPOConfig, DPOTrainer
 
 import meepsquared as m2
-from meepsquared import MeepLanguageModel, _checkpointing, _preference
+from meepsquared import MeepLanguageModel, _checkpointing, _compile, _preference
 from meepsquared.job import TrainingJob
 
 from conftest import CHATML
@@ -148,6 +148,34 @@ def test_the_reference_pass_keeps_the_layers_layout(tokenizer, tmp_path):
     assert _checkpointing.kinds(model) == ["whole", "none"]
     loss_and_gradients(t)
     assert _checkpointing.kinds(model) == ["whole", "none"]
+
+
+@pytest.mark.parametrize("padding_free", [True, False])
+def test_the_reference_runs_the_compiled_layers_that_train(tokenizer, tmp_path, padding_free):
+    """A pass without gradients would run another compiled version of the layers, which rounds differently."""
+    model = adapted()
+    t = trainer(model, tokenizer, tmp_path, padding_free=padding_free)
+    move(model)
+    expected, expected_gradients = loss_and_gradients(t)
+    seen = []
+    layer = _checkpointing.layers(model)[0]
+    layer.register_forward_hook(lambda module, args, out: seen.append(torch.is_grad_enabled()))
+    try:
+        _compile.apply(model, backend="aot_eager_decomp_partition", passes=2)
+        loss, gradients = loss_and_gradients(t)
+        # The model that trains, then the reference
+        assert seen == [True, True]
+        assert loss == pytest.approx(expected, rel=1e-5)
+        for name, gradient in gradients.items():
+            torch.testing.assert_close(gradient, expected_gradients[name], rtol=1e-4, atol=1e-6)
+        # An evaluation has no gradients in either pass
+        seen.clear()
+        model.eval()
+        with torch.no_grad():
+            t.compute_loss(model, t.data_collator([t.train_dataset[0]]))
+        assert seen == [False, False]
+    finally:
+        _compile.uncompiled(model)
 
 
 def test_every_trainer_with_a_reference_pass_keeps_the_layout():

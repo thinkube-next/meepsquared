@@ -474,10 +474,11 @@ def patch_trainers() -> None:
     def patch_dpo(module) -> None:
         _patch(module.DPOTrainer, module.DPOConfig, "dpo", trl_1)
         module.DPOTrainer._prepare_dataset = _preference.skip_tokenized(module.DPOTrainer._prepare_dataset)
-        keep_layout(module)
+        keep_layout(module, reference=True)
 
-    def keep_layout(module) -> None:
-        module.disable_gradient_checkpointing = _preference.layout_kept(module.disable_gradient_checkpointing)
+    def keep_layout(module, reference: bool = False) -> None:
+        module.disable_gradient_checkpointing = _preference.layout_kept(module.disable_gradient_checkpointing,
+                                                                        reference)
 
     _imports.when_imported("trl.trainer.dpo_trainer", patch_dpo)
     _imports.when_imported("trl.trainer.grpo_trainer", patch_grpo)

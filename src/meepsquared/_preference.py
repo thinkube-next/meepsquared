@@ -22,6 +22,11 @@ Meep² adds is how the model computes them:
   TRL switches checkpointing off for it and on again for every layer.
   layout_kept() switches off the layers that recompute, and back on those
   alone, so the layout measured for the memory stays (meepsquared._checkpointing).
+- The compiled layers. torch.compile makes one version of a layer for a pass
+  with gradients and another for a pass without, and in 16 bits the two round
+  differently: a new adapter's log-ratios come out up to 2 nats from zero on
+  Gemma 4. as_training() runs the reference pass through the version that
+  trains, keeping nothing for a backward pass.
 
 The data is tokenized by TRL's own preparation, run without a trainer (see
 tokenized), into prompt_ids, chosen_ids and rejected_ids. The two sequences of
@@ -30,6 +35,7 @@ memory of a batch of pairs is measured as a batch of sequences.
 """
 
 import contextlib
+import dataclasses
 import functools
 import hashlib
 from typing import Optional
@@ -92,9 +98,45 @@ def drop_new_reference(model) -> bool:
     return True
 
 
-def layout_kept(disable_checkpointing):
+def _not_kept(_):
+    """What autograd keeps of a tensor it would save for the backward pass of a pass that has none."""
+
+
+@contextlib.contextmanager
+def as_training(model):
+    """Inside the context, a pass without gradients of a model in training runs its compiled layers in the version a
+    pass with gradients runs. Autograd saves nothing of it, and its outputs carry no gradient."""
+    import torch
+
+    from meepsquared import _compile
+
+    if not model.training or not _compile.compiled(model):
+        yield
+        return
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    forward = base.forward
+
+    @functools.wraps(forward)
+    def recorded(*args, **kwargs):
+        with torch.enable_grad(), torch.autograd.graph.saved_tensors_hooks(_not_kept, _not_kept):
+            out = forward(*args, **kwargs)
+        for field in dataclasses.fields(out):
+            value = getattr(out, field.name)
+            if isinstance(value, torch.Tensor):
+                setattr(out, field.name, value.detach())
+        return out
+
+    base.forward = recorded
+    try:
+        yield
+    finally:
+        base.forward = forward
+
+
+def layout_kept(disable_checkpointing, reference: bool = False):
     """TRL's disable_gradient_checkpointing, for a module that holds it: on a meepsquared model, the layers that
-    recompute stop doing so inside the context, and those alone start again after it."""
+    recompute stop doing so inside the context, and those alone start again after it. `reference`: the context holds
+    a reference pass alone, which then runs as_training."""
 
     @contextlib.contextmanager
     def disabled(model, gradient_checkpointing_kwargs=None):
@@ -106,7 +148,8 @@ def layout_kept(disable_checkpointing):
         for module in recomputing:
             module.gradient_checkpointing = False
         try:
-            yield
+            with as_training(model) if reference else contextlib.nullcontext():
+                yield
         finally:
             for module in recomputing:
                 module.gradient_checkpointing = True
