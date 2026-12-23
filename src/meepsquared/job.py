@@ -767,7 +767,7 @@ class _Data:
     weights: Optional[list]
     decision: Decision
     report: dict
-    # The tokens of each image of each training row, for data with images
+    # For data with images, what the vision tower reads for each image of each training row (_vision.tower_tokens)
     image_tokens: Optional[list] = None
 
 
@@ -1798,7 +1798,8 @@ class TrainingJob:
             eval_prepared = eval_prepared.remove_columns([c for c in eval_prepared.column_names
                                                           if c in _preprocess.FACT_COLUMNS])
         decision = Decision(**report["decision"])
-        image_tokens = list(train[_vision.IMAGE_TOKENS]) if images is not None else None
+        image_tokens = (_vision.tower_tokens(tokenizer, list(train[_vision.IMAGE_TOKENS])) if images is not None
+                        else None)
         return _Data(train, eval_prepared, loading, report["held"], kinds, weights, decision, report, image_tokens)
 
     def _preprocess_inputs(self, tokenizer, kind: str, answer_args: dict, markers, max_length: int,
@@ -2520,7 +2521,7 @@ class TrainingJob:
                 eval_median = _checkpointing.median_batch(eval_shapes)
                 eval_mean = _checkpointing.mean_tokens(eval_shapes)
                 if images:
-                    eval_images = list(eval_prepared[_vision.IMAGE_TOKENS])
+                    eval_images = _vision.tower_tokens(tokenizer, list(eval_prepared[_vision.IMAGE_TOKENS]))
                     eval_largest = _vision.timed_batch(eval_prepared, eval_batches_of, eval_shapes, eval_largest,
                                                        eval_images, bound=True)
                     eval_median = _vision.timed_batch(eval_prepared, eval_batches_of, eval_shapes, eval_median,

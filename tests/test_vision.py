@@ -1,9 +1,11 @@
 # Copyright Alejandro Martínez Corriá and the Thinkube contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Training on images, on the CPU: a random Qwen 3.5 of two layers with its vision tower, and its real processor."""
+"""Training on images, on the CPU: a random Qwen 3.5 and a random Gemma 4 of two layers with their vision towers, and
+their real processors."""
 
 import importlib.util
+import re
 
 import pytest
 import torch
@@ -24,8 +26,18 @@ TEMPLATE = (
 )
 
 
+GEMMA_TOKENS = {"image_token": "<|image|>", "boi_token": "<|image>", "eoi_token": "<image|>",
+                "audio_token": "<|audio|>", "boa_token": "<|audio>", "eoa_token": "<audio|>"}
+
+
+def written_for(template, processor) -> str:
+    """A template of this file with the placeholder of the processor's family in place of Qwen's."""
+    return template if processor.image_token == "<|image_pad|>" else template.replace(
+        "<|vision_start|><|image_pad|><|vision_end|>", processor.image_token)
+
+
 @pytest.fixture
-def processor(chat_tokenizer):
+def qwen_processor(chat_tokenizer):
     from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
     from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
     from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor
@@ -35,6 +47,56 @@ def processor(chat_tokenizer):
     images = Qwen2VLImageProcessor(patch_size=16, merge_size=2, temporal_patch_size=2, min_pixels=32 * 32,
                                    max_pixels=128 * 128)
     return Qwen3VLProcessor(images, tokenizer, Qwen3VLVideoProcessor(), chat_template=TEMPLATE)
+
+
+@pytest.fixture
+def gemma_processor(chat_tokenizer):
+    from transformers import PreTrainedTokenizerFast
+    from transformers.models.gemma4.feature_extraction_gemma4 import Gemma4AudioFeatureExtractor
+    from transformers.models.gemma4.image_processing_gemma4 import Gemma4ImageProcessor
+    from transformers.models.gemma4.processing_gemma4 import Gemma4Processor
+    from transformers.models.gemma4.video_processing_gemma4 import Gemma4VideoProcessor
+
+    plain = chat_tokenizer(TEMPLATE)
+    plain.add_tokens(list(GEMMA_TOKENS.values()), special_tokens=True)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=plain.backend_tokenizer, unk_token="<unk>",
+                                        pad_token="<pad>", eos_token="</s>", extra_special_tokens=GEMMA_TOKENS)
+    processor = Gemma4Processor(Gemma4AudioFeatureExtractor(), Gemma4ImageProcessor(max_soft_tokens=70), tokenizer,
+                                Gemma4VideoProcessor(), image_seq_length=70)
+    processor.chat_template = tokenizer.chat_template = written_for(TEMPLATE, processor)
+    return processor
+
+
+@pytest.fixture(params=["qwen3_5", "gemma4"])
+def processor(request):
+    return request.getfixturevalue({"qwen3_5": "qwen_processor", "gemma4": "gemma_processor"}[request.param])
+
+
+def ready(model):
+    """The model marked as MeepVisionModel.from_pretrained marks it."""
+    _vision.prepare(model)
+    model._meepsquared = {"padding_free": True, "liger": False, "vision": True}
+    model.max_seq_length = 256
+    return model
+
+
+def tiny_gemma(processor):
+    """A sliding and a full layer, and the embeddings each layer takes of its own, as Gemma 4's small models have."""
+    from transformers import Gemma4Config, Gemma4ForConditionalGeneration
+
+    torch.manual_seed(0)
+    tokenizer = processor.tokenizer
+    config = Gemma4Config(
+        text_config=dict(vocab_size=len(tokenizer), vocab_size_per_layer_input=len(tokenizer), hidden_size=32,
+                         intermediate_size=64, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+                         head_dim=8, global_head_dim=16, hidden_size_per_layer_input=8, sliding_window=16,
+                         layer_types=["sliding_attention", "full_attention"], max_position_embeddings=512,
+                         pad_token_id=tokenizer.pad_token_id, final_logit_softcapping=30.0),
+        vision_config=dict(num_hidden_layers=2, hidden_size=32, intermediate_size=64, num_attention_heads=2,
+                           num_key_value_heads=2, head_dim=16, position_embedding_size=1024, use_clipped_linears=True),
+        image_token_id=processor.image_token_id, video_token_id=processor.video_token_id,
+        audio_token_id=processor.audio_token_id)
+    return ready(Gemma4ForConditionalGeneration(config))
 
 
 def tiny_qwen(processor, **text):
@@ -50,16 +112,28 @@ def tiny_qwen(processor, **text):
                            num_position_embeddings=64),
         image_token_id=ids("<|image_pad|>"), video_token_id=ids("<|video_pad|>"),
         vision_start_token_id=ids("<|vision_start|>"), vision_end_token_id=ids("<|vision_end|>"))
-    model = Qwen3_5ForConditionalGeneration(config)
-    _vision.prepare(model)
-    model._meepsquared = {"padding_free": True, "liger": False, "vision": True}
-    model.max_seq_length = 256
-    return model
+    return ready(Qwen3_5ForConditionalGeneration(config))
 
 
 @pytest.fixture
 def model(processor):
+    if processor.image_token == GEMMA_TOKENS["image_token"]:
+        return tiny_gemma(processor)
     return tiny_qwen(processor, layer_types=["full_attention"] * 2)
+
+
+def is_gemma(model) -> bool:
+    return _vision.family(model) is _vision.FAMILIES["gemma4"]
+
+
+def in_tower(name) -> bool:
+    return ".visual." in name or ".vision_tower." in name
+
+
+def in_block(name) -> tuple:
+    """(number of the tower's block, path within it) of a name in a vision tower."""
+    number, path = re.search(r"\.(?:visual\.blocks|vision_tower\.encoder\.layers)\.(\d+)\.(.*)", name).groups()
+    return int(number), path
 
 
 def picture(width, height, color, orientation=None):
@@ -194,9 +268,14 @@ def test_each_example_in_a_batch_gets_what_it_gets_alone(model, processor, data,
     batch = laid(rows)
     together, gradients = run([batch])
     assert torch.allclose(together, alone, atol=1e-5)
-    assert gradients.keys() == alone_gradients.keys() and any("visual" in name for name in gradients)
+    assert gradients.keys() == alone_gradients.keys() and any(map(in_tower, gradients))
     for name, gradient in gradients.items():
         assert torch.allclose(gradient, alone_gradients[name], rtol=1e-3, atol=1e-4), name
+    if is_gemma(model):
+        # Its positions are the place in the example; read as one example, the row changes them all
+        one = {**batch, "position_ids": torch.arange(batch["input_ids"].shape[1])[None]}
+        assert not torch.allclose(run([one])[0], alone, atol=1e-5)
+        return
     flat = {**batch, _vision.ROPE_POSITIONS: batch["position_ids"].expand(3, 1, -1)}
     assert not torch.allclose(run([flat])[0], alone, atol=1e-5)
 
@@ -209,26 +288,28 @@ def test_a_batch_laid_end_to_end_is_padded_as_one_more_example(model, processor,
     assert length % 64 == 0 and 0 < length - total < 64
     assert batch["position_ids"][0, total:].tolist() == list(range(length - total))
     assert (batch["labels"][:, total:] == -100).all() and batch["seq_idx"][0, -1] == 2
-    assert batch[_vision.ROPE_POSITIONS].shape == (3, 1, length)
+    assert is_gemma(model) or batch[_vision.ROPE_POSITIONS].shape == (3, 1, length)
     exact = trainer(adapted(model), processor, data, tmp_path).data_collator([data[0], data[1]])
     with torch.no_grad():
         assert torch.allclose(model(**batch).logits[:, :total], model(**exact).logits, atol=1e-5)
 
 
-def test_a_worker_s_copy_of_the_collator_holds_no_weights(model):
+def test_a_worker_s_copy_of_the_collator_holds_no_weights(qwen_processor):
     import pickle
 
+    model = tiny_qwen(qwen_processor, layer_types=["full_attention"] * 2)
     copy = pickle.loads(pickle.dumps(_vision.RopePositions(adapted(model))))
     assert not any(torch.is_tensor(value) or isinstance(value, torch.nn.Module) for value in vars(copy).values())
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or importlib.util.find_spec("fla") is None,
                     reason="flash-linear-attention's kernels run on a GPU")
-def test_linear_attention_restarts_at_each_example_with_images(processor, data, tmp_path):
+def test_linear_attention_restarts_at_each_example_with_images(qwen_processor, data, tmp_path):
     """The kernels a Qwen 3.5 trains with, in FP32: the packed attention, the convolution and the delta rule."""
     from meepsquared import _linear_attention, _varlen
 
     _varlen.register()
+    processor = qwen_processor
     hybrid = tiny_qwen(processor, layer_types=["linear_attention", "full_attention"], linear_key_head_dim=8,
                        linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=4,
                        initializer_range=0.5)
@@ -260,10 +341,10 @@ def test_images_need_the_vision_tower(tiny_model, processor, data, tmp_path):
 @pytest.mark.parametrize("checkpointing", [False, True])
 def test_the_language_model_learns_and_the_tower_does_not(model, processor, data, tmp_path, checkpointing):
     peft = adapted(model, use_gradient_checkpointing=checkpointing)
-    assert not any("visual" in name for name, p in peft.named_parameters() if p.requires_grad)
+    assert not any(in_tower(name) for name, p in peft.named_parameters() if p.requires_grad)
     before = {name: p.detach().clone() for name, p in peft.named_parameters()}
     features = []
-    model.model.visual.register_forward_hook(lambda module, args, out: features.append(out.pooler_output))
+    _vision.tower(model).register_forward_hook(lambda module, args, out: features.append(out.last_hidden_state))
     trainer(peft, processor, data, tmp_path, max_steps=2, learning_rate=0.1).train()
     changed = {name for name, p in peft.named_parameters() if not torch.equal(p, before[name])}
     assert changed and all("language_model" in name and "lora_" in name for name in changed)
@@ -273,10 +354,14 @@ def test_the_language_model_learns_and_the_tower_does_not(model, processor, data
 def trained(peft) -> set:
     """The layers with an adapter: the tower's by their path in a block, the language model's by their last name."""
     names = {name.split(".lora_")[0] for name, p in peft.named_parameters() if p.requires_grad}
-    return {name.split(".blocks.")[1][2:] if ".visual." in name else name.rsplit(".", 1)[-1] for name in names}
+    return {in_block(name)[1] if in_tower(name) else name.rsplit(".", 1)[-1] for name in names}
 
 
-ATTENTION, MLP = {"attn.qkv", "attn.proj"}, {"mlp.linear_fc1", "mlp.linear_fc2"}
+ATTENTION, MLP = {"the tower's attention"}, {"the tower's MLP"}
+QWEN_TOWER = {"the tower's attention": {"attn.qkv", "attn.proj"},
+              "the tower's MLP": {"mlp.linear_fc1", "mlp.linear_fc2"}}
+GEMMA_TOWER = {"the tower's attention": {f"self_attn.{name}_proj.linear" for name in "qkvo"},
+               "the tower's MLP": {f"mlp.{name}_proj.linear" for name in ("gate", "up", "down")}}
 LANGUAGE_ATTENTION, LANGUAGE_MLP = {"q_proj", "k_proj", "v_proj", "o_proj"}, {"gate_proj", "up_proj", "down_proj"}
 
 
@@ -288,15 +373,20 @@ LANGUAGE_ATTENTION, LANGUAGE_MLP = {"q_proj", "k_proj", "v_proj", "o_proj"}, {"g
     ({"target_modules": ["q_proj"]}, ATTENTION | MLP | {"q_proj"})])
 def test_the_vision_layers_chosen_get_adapters_and_the_merger_none(model, chosen, expected):
     peft = adapted(model, finetune_vision_layers=True, **chosen)
-    assert trained(peft) == expected
-    assert not any("merger" in name for name, p in peft.named_parameters() if p.requires_grad)
+    of_tower = GEMMA_TOWER if is_gemma(model) else QWEN_TOWER
+    assert trained(peft) == {layer for name in expected for layer in of_tower.get(name, {name})}
+    assert not any("merger" in name or "embed_vision" in name for name, p in peft.named_parameters() if p.requires_grad)
 
 
 def test_a_regular_expression_names_the_vision_layers_itself(model):
     with pytest.raises(ValueError, match="regular expression"):
         adapted(model, finetune_vision_layers=True, target_modules=".*q_proj")
-    peft = adapted(model, target_modules=r".*visual\.blocks\.\d+\.attn\.qkv")
-    assert trained(peft) == {"attn.qkv"} and _vision.trains(peft)
+    expression, layer = r".*visual\.blocks\.\d+\.attn\.qkv", "attn.qkv"
+    if is_gemma(model):
+        layer = "self_attn.q_proj.linear"
+        expression = r".*vision_tower\.encoder\.layers\.\d+\." + re.escape(layer)
+    peft = adapted(model, target_modules=expression)
+    assert trained(peft) == {layer} and _vision.trains(peft)
 
 
 @pytest.mark.parametrize("checkpointing", [False, True, 1, "selective"])
@@ -309,8 +399,7 @@ def test_the_vision_layers_learn(model, processor, data, tmp_path, checkpointing
     trainer(peft, processor, pictures, tmp_path, max_steps=2, learning_rate=0.1).train()
     changed = {name for name, p in peft.named_parameters() if not torch.equal(p, before[name])}
     assert all("lora_" in name for name in changed)
-    for block in range(2):
-        assert any(f"visual.blocks.{block}." in name for name in changed)
+    assert {in_block(name)[0] for name in changed if in_tower(name)} == {0, 1}
     assert any("language_model" in name for name in changed) is language
 
 
@@ -330,10 +419,11 @@ def test_recomputing_the_tower_s_blocks_gives_the_same_gradients(model, processo
         peft(**batch).loss.backward()
         return {name: p.grad.clone() for name, p in peft.named_parameters() if p.grad is not None}, len(runs)
 
-    _vision.blocks(peft)[0].norm1.register_forward_hook(lambda *_: runs.append(1))
+    norm = next(m for name, m in _vision.blocks(peft)[0].named_modules() if "norm" in name)
+    norm.register_forward_hook(lambda *_: runs.append(1))
     kept, once = gradients(_checkpointing.Recompute(0, 0, tower=0))
     recomputed, twice = gradients(_checkpointing.Recompute(0, 0, tower=1))
-    assert (once, twice) == (1, 2) and any("visual" in name for name in kept)
+    assert (once, twice) == (1, 2) and any(map(in_tower, kept))
     assert kept.keys() == recomputed.keys()
     for name in kept:
         torch.testing.assert_close(recomputed[name], kept[name])
@@ -361,15 +451,22 @@ def test_a_frozen_tower_s_blocks_are_never_recomputed(model):
 
 def test_the_images_measured_are_the_most_a_micro_batch_can_hold(model):
     assert _vision.most_image_tokens([[4], [6, 2], [], [7]], 2) == (6, 2, 7)
-    vision = _vision.tower(model)
-    out = vision(**_vision.tower_inputs(vision, (6, 2, 7)))
-    assert out.pooler_output.shape[0] == 15
+    out = _vision.tower(model)(**_vision.tower_inputs(model, (6, 2, 7)))
+    # One feature for each token: Qwen's merger is part of its tower, Gemma's tower ends in its pooler
+    assert (out.last_hidden_state if is_gemma(model) else out.pooler_output).shape[0] == 15
 
 
 def test_image_tokens_are_those_of_each_image(model, processor, data):
     lengths, tokens = _vision.example_tokens(data, processor)
-    # 32 x 32 pixels a token: 64 x 96, then 128 x 64 and 32 x 32, no image, and 128 x 32 turned
-    assert tokens == [[6], [8, 1], [], [4]] and lengths == _vision.example_lengths(data, processor)
+    assert lengths == _vision.example_lengths(data, processor)
+    read = _vision.tower_tokens(processor, tokens)
+    if is_gemma(model):
+        # Each image is scaled to at most 70 tokens of 48 x 48 pixels, its sides kept in proportion, and padded to 70:
+        # 6 x 10, 11 x 5 and 8 x 8, no image, and 4 x 16
+        assert tokens == [[60], [55, 64], [], [64]] and read == [[70], [70, 70], [], [70]]
+    else:
+        # 32 x 32 pixels a token: 64 x 96, then 128 x 64 and 32 x 32, no image, and 128 x 32 turned
+        assert tokens == [[6], [8, 1], [], [4]] and read == tokens
 
 
 GIB = 2**30
@@ -464,10 +561,19 @@ def test_the_merged_model_keeps_the_tower_and_the_checkpoint_s_names(model, proc
 
 
 def test_other_families_are_refused():
-    from transformers import LlamaConfig
+    from transformers import Gemma4Config, LlamaConfig
 
-    with pytest.raises(NotImplementedError, match="qwen3_5"):
+    with pytest.raises(NotImplementedError, match="qwen3_5, gemma4"):
         _vision.check_family(LlamaConfig())
+    _vision.check_family(Gemma4Config())
+    with pytest.raises(NotImplementedError, match="use_bidirectional_attention"):
+        _vision.check_family(Gemma4Config(text_config={"use_bidirectional_attention": "vision"}))
+
+
+def test_the_tower_stays_in_16_bits(model):
+    names = _vision.modules_in_16_bits(model.config)
+    assert names == (["model.vision_tower", "model.embed_vision"] if is_gemma(model) else ["model.visual"])
+    assert _vision.outside_4_bits(model) == {m for name in names for m in model.get_submodule(name).modules()}
 
 
 MARKED = (
@@ -482,7 +588,7 @@ MARKED = (
 def make_job(model, processor, data, output, recipe=None, overrides=None, **fields):
     from meepsquared import Overrides, Recipe, TrainingJob
 
-    processor.chat_template = processor.tokenizer.chat_template = MARKED
+    processor.chat_template = processor.tokenizer.chat_template = written_for(MARKED, processor)
     return TrainingJob(model=model, tokenizer=processor, data=data, output=str(output), report_to="none",
                        recipe=Recipe(**{"effective_batch": 2, "optimizer": "adamw_torch", "max_length": 256,
                                         "learning_rate": 0.1, "warmup_steps": 0, **(recipe or {})}),
@@ -501,7 +607,7 @@ def test_a_job_trains_on_images(model, processor, data, tmp_path):
     before = {name: p.detach().clone() for name, p in job.trainer().model.named_parameters()}
     result = job.train()
     changed = {name for name, p in job.trainer().model.named_parameters() if not torch.equal(p, before[name])}
-    assert result.steps == 2 and changed and not any("visual" in name for name in changed)
+    assert result.steps == 2 and changed and not any(map(in_tower, changed))
     result.save(tmp_path / "adapter")
     assert (tmp_path / "adapter" / "adapter_config.json").exists()
 
@@ -542,7 +648,7 @@ def test_a_job_trains_the_vision_layers(model, processor, data, tmp_path):
     before = {name: p.detach().clone() for name, p in job.trainer().model.named_parameters()}
     job.train()
     changed = {name for name, p in job.trainer().model.named_parameters() if not torch.equal(p, before[name])}
-    assert any("visual" in name for name in changed) and any("language_model" in name for name in changed)
+    assert any(map(in_tower, changed)) and any("language_model" in name for name in changed)
 
 
 def test_a_job_lays_out_the_vision_blocks_with_the_layers(model, processor, data, tmp_path, monkeypatch):
@@ -568,7 +674,8 @@ def test_a_job_lays_out_the_vision_blocks_with_the_layers(model, processor, data
     assert plan["checkpointed_layers"].value == 0 and plan["vision_blocks"].value == 1
     assert [b.gradient_checkpointing for b in _vision.blocks(job.trainer().model)] == [True, False]
     trained = job.trainer()._meepsquared_layout.trained
-    assert sum(measured[0]) == max(sum(sum([[6], [8, 1], [4]][i]) for i in batch) for batch in trained)
+    tokens = _vision.tower_tokens(processor, _vision.example_tokens(data.select([0, 1, 3]), processor)[1])
+    assert sum(measured[0]) == max(sum(sum(tokens[i]) for i in batch) for batch in trained)
 
 
 def test_a_job_evaluates_on_images(model, processor, data, tmp_path):
@@ -671,6 +778,6 @@ def test_the_batch_timed_holds_the_most_images_at_the_longest_length(model, proc
 def test_a_vision_tower_is_estimated_in_16_bits(model):
     from meepsquared import _fit
 
-    shape = _fit.shape(model, ["q_proj"])
+    shape = _fit.shape(model, ["q_proj"], vision=True)
     tower = sum(p.numel() for p in _vision.tower(model).parameters())
     assert shape.other >= tower and shape.linear + shape.other == sum(p.numel() for p in model.parameters())

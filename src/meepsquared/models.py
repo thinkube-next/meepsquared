@@ -396,12 +396,7 @@ class MeepLanguageModel:
         if liger is None:
             liger = _liger.wanted()[0]
         hub = {"token": token, "trust_remote_code": trust_remote_code}
-        quantization = None
-        if load_in_4bit:
-            quantization = four_bit_config(dtype, double_quant, quant_storage)
-            if vision:
-                # Naming modules replaces Transformers' own list, which leaves the output layer out
-                quantization.llm_int8_skip_modules = ["lm_head", "model.visual"]
+        quantization = four_bit_config(dtype, double_quant, quant_storage) if load_in_4bit else None
         # One process per GPU (torchrun, accelerate launch) puts the model on its own GPU
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
         device_map = device_map if device_map is not None else {"": "mps" if _mps.available() else local_rank}
@@ -435,6 +430,9 @@ class MeepLanguageModel:
         model_config = AutoConfig.from_pretrained(model_name, **hub)
         if vision:
             _vision.check_family(model_config)
+            if load_in_4bit:
+                # Naming modules replaces Transformers' own list, which leaves the output layer out
+                quantization.llm_int8_skip_modules = ["lm_head", *_vision.modules_in_16_bits(model_config)]
         attention_auto, attention_why = choose_attention(model_config)
         if attn_implementation is None:
             attn_implementation = attention_auto

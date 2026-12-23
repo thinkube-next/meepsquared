@@ -762,7 +762,7 @@ def measure_tower(model, image_tokens: tuple) -> TowerFigures:
     vision = _vision.tower(model)
     with _Measuring(model) as m:
         def forward():
-            return vision(**_vision.tower_inputs(vision, image_tokens))
+            return vision(**_vision.tower_inputs(model, image_tokens))
 
         total = len(m.blocks)
         _held(forward, m.base, Recompute(tower=total))  # the first forward allocates workspaces

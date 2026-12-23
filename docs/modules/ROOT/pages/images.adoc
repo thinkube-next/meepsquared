@@ -4,7 +4,7 @@
 _Training a model on conversations with images: its language layers, and its vision layers when you ask for them._
 
 .TL;DR
-Give `m2.TrainingJob` a dataset with an `images` column, or load the model with `m2.MeepVisionModel` and use TRL's `SFTTrainer`. LoRA trains the language layers; `vision_layers=True` trains the vision layers too. Qwen 3.5 only, in bfloat16 or in 4 bits.
+Give `m2.TrainingJob` a dataset with an `images` column, or load the model with `m2.MeepVisionModel` and use TRL's `SFTTrainer`. LoRA trains the language layers; `vision_layers=True` trains the vision layers too. Qwen 3.5 and Gemma 4 E4B, in bfloat16 or in 4 bits.
 
 Install the package with its image support: `pip install "meepsquared[vision]"`, and torchvision from the same index as your PyTorch.
 
@@ -61,23 +61,23 @@ When your images differ from ordinary photos and documents, such as medical scan
 model = m2.MeepVisionModel.get_peft_model(model, r=16, lora_alpha=16, finetune_vision_layers=True)
 ----
 
-LoRA then trains the attention and the MLP of each vision block as well; `finetune_attention_modules` and `finetune_mlp_modules` choose between them, for both parts of the model. The merger, which joins the two parts, is not trained. `finetune_language_layers=False` trains the vision layers alone. New words and new answer formats are then learned slowly, as they belong to the language layers.
+LoRA then trains the attention and the MLP of each vision block as well; `finetune_attention_modules` and `finetune_mlp_modules` choose between them, for both parts of the model. The layer that joins the two parts is not trained. `finetune_language_layers=False` trains the vision layers alone. New words and new answer formats are then learned slowly, as they belong to the language layers.
 
 Training the vision layers takes more memory and time. The training data must have images. With several processes, every example must have one.
 
 == Length
 
-An image takes as many tokens as the processor gives it: more for a larger image. An example is never cut, because a cut could fall inside an image or remove the answer. When the trainer is built, Meep² computes the length of each example, images included, and refuses the data if one is longer than `max_length` in the config, or `max_seq_length` of the model when the config gives none. A training job does the same with `Recipe(max_length=...)`, 1024 unless you set it. The error names the first such rows. Make the images smaller, or raise the limit.
+An image takes as many tokens as the processor gives it. Qwen 3.5 gives more to a larger image. Gemma 4 scales every image to about the same size, up to 280 tokens. An example is never cut, because a cut could fall inside an image or remove the answer. When the trainer is built, Meep² computes the length of each example, images included, and refuses the data if one is longer than `max_length` in the config, or `max_seq_length` of the model when the config gives none. A training job does the same with `Recipe(max_length=...)`, 1024 unless you set it. The error names the first such rows. Raise the limit, or, for Qwen 3.5, make the images smaller.
 
 == Memory
 
-With `use_gradient_checkpointing="auto"`, the default, Meep² measures a layer on a batch as long as the longest examples, image tokens included, and recomputes only as many layers as the free memory requires. Frozen vision layers run without gradients and keep nothing for the backward pass. When they train, Meep² measures one vision block too, on the largest images a micro-batch can hold, and chooses how many vision blocks and how many language layers to recompute: the pair with the lowest measured time that fits.
+With `use_gradient_checkpointing="auto"`, the default, Meep² measures a layer on a batch as long as the longest examples, image tokens included, and recomputes only as many layers as the free memory requires. Frozen vision layers run without gradients and keep nothing for the backward pass. When they train, Meep² measures one vision block too, on the most a micro-batch can hold, and chooses how many vision blocks and how many language layers to recompute: the pair with the lowest measured time that fits.
 
 A training job also times its steps on its own images, and compares their real peak with the free memory. When the steps take too much, it recomputes more vision blocks first, then more language layers.
 
 == Batches
 
-The examples of a batch are laid end to end in one row, without padding, as for text (see xref:sft.adoc[SFT]). Images of different sizes make examples of very different lengths, so padding would cost the most here. Each example attends to itself only, and each image keeps its own positions.
+The examples of a batch are laid end to end in one row, without padding, as for text (see xref:sft.adoc[SFT]). Images of different sizes can make examples of very different lengths, and padding then costs the most. Each example attends to itself only, and each image keeps its own positions.
 
 This needs an attention that keeps the examples apart, and for Qwen 3.5 flash-linear-attention, which Meep² installs. Otherwise the batches are padded, and the plan says why. To pad them yourself, set `Overrides(padding_free=False)`, or `padding_free=False` in the `SFTConfig`. With a data collator of your own, the batches are your collator's.
 
@@ -85,7 +85,8 @@ A training job can count its batch in tokens: `Recipe(tokens_per_update=16384)` 
 
 == What is refused
 
-* Model types other than Qwen 3.5.
+* Model types other than Qwen 3.5 and Gemma 4.
+* The Gemma 4 models whose image tokens attend to the ones after them: `use_bidirectional_attention` in the model's `config.json`.
 * The FP8 and NVFP4 methods, and weights shared with vLLM.
 * GRPO on images, and streamed datasets with images.
 * In a training job: `milestone_eval`, whose questions are text.
