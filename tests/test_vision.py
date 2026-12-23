@@ -383,7 +383,8 @@ def test_a_regular_expression_names_the_vision_layers_itself(model):
         adapted(model, finetune_vision_layers=True, target_modules=".*q_proj")
     expression, layer = r".*visual\.blocks\.\d+\.attn\.qkv", "attn.qkv"
     if is_gemma(model):
-        expression, layer = r".*vision_tower\.encoder\.layers\.\d+\.self_attn\.q_proj\.linear", "self_attn.q_proj.linear"
+        layer = "self_attn.q_proj.linear"
+        expression = r".*vision_tower\.encoder\.layers\.\d+\." + re.escape(layer)
     peft = adapted(model, target_modules=expression)
     assert trained(peft) == {layer} and _vision.trains(peft)
 
@@ -418,7 +419,8 @@ def test_recomputing_the_tower_s_blocks_gives_the_same_gradients(model, processo
         peft(**batch).loss.backward()
         return {name: p.grad.clone() for name, p in peft.named_parameters() if p.grad is not None}, len(runs)
 
-    next(m for name, m in _vision.blocks(peft)[0].named_modules() if "norm" in name).register_forward_hook(lambda *_: runs.append(1))
+    norm = next(m for name, m in _vision.blocks(peft)[0].named_modules() if "norm" in name)
+    norm.register_forward_hook(lambda *_: runs.append(1))
     kept, once = gradients(_checkpointing.Recompute(0, 0, tower=0))
     recomputed, twice = gradients(_checkpointing.Recompute(0, 0, tower=1))
     assert (once, twice) == (1, 2) and any(map(in_tower, kept))
