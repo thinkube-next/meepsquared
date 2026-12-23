@@ -26,6 +26,36 @@ def test_the_layer_class_is_compiled_once(tiny_model):
     assert layer_cls.forward is original
 
 
+def test_compiled_layers_are_recomputed_as_laid_out(tiny_model):
+    """Only the checkpointed layer goes through the checkpoint function, which hands back what its backward needs."""
+    model = MeepLanguageModel.get_peft_model(tiny_model, r=4, use_gradient_checkpointing=1, compile_layers=True)
+    model.train()
+    ids = torch.tensor([[3, 4, 5, 6]])
+
+    def gradients():
+        model.zero_grad()
+        model(input_ids=ids, labels=ids).loss.backward()
+        return {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+
+    expected = gradients()
+    recomputed = []
+    for index, layer in enumerate(_checkpointing.layers(model)):
+        def counting(function, *args, index=index, checkpoint=layer._gradient_checkpointing_func):
+            recomputed.append(index)
+            return checkpoint(function, *args)
+
+        layer._gradient_checkpointing_func = counting
+    try:
+        _compile.apply(model, backend="eager")
+        found = gradients()
+    finally:
+        _compile.uncompiled(model)
+    assert recomputed == [0]
+    assert found.keys() == expected.keys()
+    for name in expected:
+        torch.testing.assert_close(found[name], expected[name])
+
+
 def test_bitsandbytes_layers_stay_outside_the_compiled_region(tiny_model):
     bnb = pytest.importorskip("bitsandbytes")
     model = MeepLanguageModel.get_peft_model(tiny_model, r=4, use_gradient_checkpointing=False, compile_layers=True)

@@ -114,6 +114,23 @@ def _allow_every_kind(layer_count: int) -> None:
         dynamo_config.accumulated_recompile_limit = 4 * wanted
 
 
+def _compile_inside_checkpoint(cls, backend: str) -> None:
+    """The forward of a layer class compiled, within the function that recomputes it in the backward pass.
+
+    Transformers' GradientCheckpointingLayer wraps the forward of each class
+    that inherits from it, and its wrapper checkpoints only when it is the
+    class's own forward: compiled over it, the layers would never be
+    recomputed. The forward it wraps is compiled, and wrapped again.
+    """
+    from transformers.modeling_layers import GradientCheckpointingLayer
+
+    if not issubclass(cls, GradientCheckpointingLayer):
+        cls.forward = torch.compile(cls.forward, dynamic=True, backend=backend)
+        return
+    cls.forward = torch.compile(cls.forward.__wrapped__, dynamic=True, backend=backend)
+    cls.__init_subclass__()
+
+
 def apply(model, backend: str = "inductor") -> int:
     """Compile the forward of the decoder layers' class; returns the layer count. Applying again changes nothing.
 
@@ -132,7 +149,7 @@ def apply(model, backend: str = "inductor") -> int:
     for cls in {type(layer) for layer in all_layers}:
         if _ORIGINAL not in cls.__dict__:
             setattr(cls, _ORIGINAL, cls.forward)
-            cls.forward = torch.compile(cls.forward, dynamic=True, backend=backend)
+            _compile_inside_checkpoint(cls, backend)
     return len(all_layers)
 
 
