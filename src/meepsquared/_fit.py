@@ -104,13 +104,18 @@ def _gib(n: float) -> str:
 
 def shape(model, targets) -> Shape:
     """The Shape of a model built on the meta device: its linear layers counted apart, LoRA's parameters per rank on
-    the modules whose name ends in one of `targets`."""
+    the modules whose name ends in one of `targets`. A vision tower stays in 16 bits under every method, so its
+    layers count among the other parameters."""
     import torch
+
+    from meepsquared import _vision
 
     linear = lora = 0
     output = model.get_output_embeddings()
+    vision = _vision.tower(model)
+    apart = {output} | (set(vision.modules()) if vision is not None else set())
     for name, module in model.named_modules():
-        if isinstance(module, torch.nn.Linear) and module is not output:
+        if isinstance(module, torch.nn.Linear) and module not in apart:
             linear += module.weight.numel()
             if name.rsplit(".", 1)[-1] in targets:
                 lora += module.in_features + module.out_features
@@ -123,14 +128,15 @@ def shape(model, targets) -> Shape:
                  hidden=config.hidden_size, intermediate=intermediate, vocab=config.vocab_size)
 
 
-def model_shape(model_name: str, targets, trust_remote_code: bool = False) -> Shape:
-    """The Shape of a model id or path, read from its config with no weight loaded."""
+def model_shape(model_name: str, targets, trust_remote_code: bool = False, vision: bool = False) -> Shape:
+    """The Shape of a model id or path, read from its config with no weight loaded; `vision`: with its vision tower."""
     import torch
-    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
 
     config = AutoConfig.from_pretrained(model_name, trust_remote_code=trust_remote_code)
     with torch.device("meta"):
-        model = AutoModelForCausalLM.from_config(config, trust_remote_code=trust_remote_code)
+        model = (AutoModelForImageTextToText if vision else AutoModelForCausalLM).from_config(
+            config, trust_remote_code=trust_remote_code)
     return shape(model, targets)
 
 

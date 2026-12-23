@@ -37,7 +37,7 @@ def timing(peak):
     return _sessions.Timing(1.0, None, None, 0, None, peak)
 
 
-def checked(monkeypatch, tiny_model, peaks, layout, given=False, per_layer=GIB):
+def checked(monkeypatch, tiny_model, peaks, layout, given=False, per_layer=GIB, blocks=0):
     """_timed_steps_fitting with a budget of 10 GiB and timed steps peaking as `peaks` says, one per timing."""
     model = MeepLanguageModel.get_peft_model(tiny_model, r=4, use_gradient_checkpointing=False)
     layers = len(_checkpointing.layers(model))
@@ -59,7 +59,7 @@ def checked(monkeypatch, tiny_model, peaks, layout, given=False, per_layer=GIB):
     model._meepsquared_gradient_checkpointing = layout
     shape = _checkpointing.Shape(2, 8)
     result = job_module._timed_steps_fitting(None, model, shape, 1, 3, None, layout, SimpleNamespace(per_layer=per_layer),
-                                             layers, torch.device("cpu"), given, 0)
+                                             layers, torch.device("cpu"), given, 0, None, blocks)
     return result, timed, layers
 
 
@@ -80,6 +80,18 @@ def test_a_peak_over_the_budget_adds_layers_by_the_overshoot_then_looks_for_the_
     assert "fit, the timed steps peaking at 8.00 GiB" in corrected
     assert [t.whole for t in timed] == [0, 2, 1]
     assert all(layer.gradient_checkpointing for layer in _checkpointing.layers(tiny_model)[:layout.whole])
+
+
+def test_every_vision_block_recomputes_before_more_layers(monkeypatch, tiny_model):
+    # Of 4 vision blocks 1 recomputes: over the budget, the 4 do, then the layers as without them
+    (result, layout, corrected), timed, layers = checked(
+        monkeypatch, tiny_model, [12 * GIB, 11 * GIB, 9 * GIB], _checkpointing.Recompute(0, 0, tower=1), blocks=4)
+    assert [(t.whole, t.tower) for t in timed] == [(0, 1), (0, 4), (1, 4)]
+    assert layout == _checkpointing.Recompute(1, 0, tower=4) and "4 of 4 vision blocks recompute" in corrected
+    # Enough with the blocks alone, every layer recomputed already or not
+    (_, layout, _), timed, layers = checked(
+        monkeypatch, tiny_model, [12 * GIB, 9 * GIB], _checkpointing.Recompute(2, 0, tower=0), blocks=4)
+    assert layout == _checkpointing.Recompute(2, 0, tower=4) and len(timed) == 2
 
 
 def test_the_fewest_layers_that_fit_are_kept(monkeypatch, tiny_model):

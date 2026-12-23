@@ -186,17 +186,27 @@ def data_format(columns, task: str) -> tuple[str, list]:
     Refuses data TRL cannot train on. For SFT only those columns are kept:
     TRL chooses how to tokenize an example by the columns it finds, and a
     dataset with both "messages" and a "prompt" column (no_robots) would be
-    read as prompt and completion pairs.
+    read as prompt and completion pairs. A column of images ("images" or
+    "image") is kept beside them.
     """
+    from meepsquared import _vision
+
     columns = list(columns)
+    image = _vision.image_column(columns)
+    images = [image] if image is not None else []
     if task == "grpo":
+        if images:
+            raise NotImplementedError(f"data has a column of images ({image!r}); GRPO trains on text")
         if "prompt" in columns:
             return PROMPTS, columns
         raise ValueError(f"data has the columns {columns}; GRPO takes a 'prompt' column")
     if "messages" in columns:
-        return CONVERSATIONS, ["messages"]
+        return CONVERSATIONS, ["messages"] + images
     if "prompt" in columns and "completion" in columns:
-        return PAIRS, ["prompt", "completion"]
+        return PAIRS, ["prompt", "completion"] + images
+    if images:
+        raise ValueError(f"data has the columns {columns}; with images, SFT takes conversations ('messages') or prompt "
+                         "and completion pairs ('prompt', 'completion')")
     if "text" in columns:
         return PLAIN_TEXT, ["text"]
     raise ValueError(f"data has the columns {columns}; SFT takes conversations ('messages'), "
@@ -259,6 +269,8 @@ class Recipe:
     computed on the tokens routed to each expert (see meepsquared._moe).
     answers_only: the loss on the answers alone (on for conversations and
     prompt and completion pairs; plain text has no answers).
+    vision_layers: SFT on data with images only, LoRA on the attention and MLP
+    of the vision layers too (off: they stay frozen; see meepsquared._vision).
     max_cut_share: SFT only, the largest share of examples whose answer
     tokens max_length may cut; more is refused (unset: reported only).
     source_weights: SFT only, a weight for the loss of the rows of each
@@ -316,6 +328,7 @@ class Recipe:
     top_p: Optional[float] = None
     top_k: Optional[int] = None
     chat_template_kwargs: Optional[dict] = None
+    vision_layers: Optional[bool] = None
     max_cut_share: Optional[float] = None
     source_weights: Optional[dict] = None
     labels: Optional[list] = None
@@ -380,7 +393,7 @@ class Recipe:
                              "both state the batch per update; give one: tokens, or examples")
         for name in ("learning_rate", "max_grad_norm", "temperature"):
             _check_positive(name, getattr(self, name), (int, float))
-        for name in ("experts", "answers_only"):
+        for name in ("experts", "answers_only", "vision_layers"):
             value = getattr(self, name)
             if value is not None and not isinstance(value, bool):
                 raise ValueError(f"{name} must be true or false, not {value!r}")
@@ -754,6 +767,8 @@ class _Data:
     weights: Optional[list]
     decision: Decision
     report: dict
+    # The tokens of each image of each training row, for data with images
+    image_tokens: Optional[list] = None
 
 
 @dataclass
@@ -861,6 +876,8 @@ class TrainingJob:
     _first: Optional[dict] = field(default=None, init=False, repr=False, compare=False)
     # What is loaded, and whether it fits (meepsquared._fit), decided once
     _fit: Any = field(default=None, init=False, repr=False, compare=False)
+    # Whether the data has images (see has_images), read once
+    _with_images: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if self.model is None or (isinstance(self.model, str) and not self.model):
@@ -950,6 +967,8 @@ class TrainingJob:
             raise ValueError("recipe.max_cut_share and recipe.source_weights are SFT settings")
         if self.task != "sft" and self.recipe.answers_only is not None:
             raise ValueError("recipe.answers_only is an SFT setting; GRPO's loss is on the completions already")
+        if self.task != "sft" and self.recipe.vision_layers is not None:
+            raise ValueError("recipe.vision_layers is an SFT setting: the other tasks train on text")
         if self.task == "grpo" and self.recipe.tokens_per_update is not None:
             raise ValueError("recipe.tokens_per_update is an SFT setting; GRPO's batch counts completions, "
                              "recipe.effective_batch")
@@ -1254,13 +1273,14 @@ class TrainingJob:
             free -= int(_default_grpo("vllm_gpu_memory_utilization") * total)
         margin = _checkpointing.margin(torch.device("cuda", index), free, total)
         targets = recipe.targets if recipe.targets is not None else _default_targets()
-        shape = _fit.model_shape(self.model, targets)
+        images = self.has_images()
+        shape = _fit.model_shape(self.model, targets, **({"vision": True} if images else {}))
         optimizer = recipe.optimizer if recipe.optimizer is not None else OPTIMIZER
         methods = ("lora",) if overrides.milestone_engine == "vllm" else _fit.AUTO_METHODS
         fit = _fit.choose(shape, free, margin, self.method, recipe.max_length, MAX_LENGTH,
                           recipe.rank if recipe.rank is not None else RANK,
                           _checkpointing.optimizer_state_bytes(optimizer), liger=overrides.liger is not False,
-                          may_cut=self.task == "sft", methods=methods)
+                          may_cut=self.task == "sft" and not images, methods=methods)
         if way is not None:
             fit = dataclasses.replace(fit, swap=way)
         self._fit = fit
@@ -1468,12 +1488,56 @@ class TrainingJob:
         split = split if split is not None else EVAL_SPLIT
         return load_dataset(str(data), split=split), f"{data}, split {split}"
 
+    def has_images(self) -> bool:
+        """Whether an SFT job's data has a column of images, read from the names of its columns. A JSON file holds
+        none: its columns are text and numbers."""
+        from datasets import Dataset
+
+        from meepsquared import _preprocess, _vision
+
+        if self.task != "sft":
+            return False
+        if self._with_images is None:
+            if self.preprocessed is not None:
+                self._with_images = "images" in _preprocess.report_of(self.preprocessed)
+            else:
+                file = isinstance(self.data, (str, os.PathLike)) and Path(self.data).exists()
+                if file and Path(self.data).suffix.lower() == ".parquet":
+                    import pyarrow.parquet
+
+                    columns = pyarrow.parquet.read_schema(self.data).names
+                elif file:
+                    columns = []
+                else:
+                    columns = self.data.column_names if isinstance(self.data, Dataset) else self._dataset()[0].column_names
+                self._with_images = _vision.image_column(columns) is not None
+        return self._with_images
+
+    def _check_images(self) -> None:
+        """What a job on data with images refuses, before anything is loaded."""
+        if not self.has_images():
+            if self.recipe.vision_layers:
+                raise ValueError("recipe.vision_layers=True: the data has no column of images ('images' or 'image'), so "
+                                 "the vision layers would learn nothing")
+            return
+        if self.recipe.tokens_per_update is not None:
+            raise NotImplementedError("recipe.tokens_per_update: data with images is batched by examples; give "
+                                      "recipe.effective_batch")
+        if self.overrides.padding_free:
+            raise NotImplementedError("overrides.padding_free=True: batches with images are padded")
+        if self.milestone_eval is not None:
+            raise NotImplementedError("milestone_eval answers questions of text, and the data has images; give "
+                                      "milestones without it, or eval_data")
+        if self.method in ("fp8", "nvfp4"):
+            raise NotImplementedError(f"method={self.method!r}: data with images trains with 'lora' or 'qlora'")
+
     def _load(self, max_length: int):
-        """The model and tokenizer, and the loading decisions."""
+        """The model and tokenizer, and the loading decisions; for data with images, the model with its vision tower
+        and its processor."""
         import torch
 
         from meepsquared import _mps, _unified_memory
-        from meepsquared.models import MeepLanguageModel
+        from meepsquared.models import MeepLanguageModel, MeepVisionModel
 
         overrides = self.overrides
         if not isinstance(self.model, str):
@@ -1488,6 +1552,9 @@ class TrainingJob:
             if overrides.attention is not None or overrides.liger is not None:
                 raise ValueError("overrides.attention and overrides.liger are loading choices, and the model is "
                                  "loaded already; load it with them set")
+            if self.has_images() and not model._meepsquared.get("vision"):
+                raise ValueError("model: the data has images, and the model was loaded without its vision tower; load "
+                                 "it with MeepVisionModel.from_pretrained")
             four_bit = bool(getattr(model, "is_loaded_in_4bit", False))
             fp8 = bool(model._meepsquared.get("fp8", False))
             nvfp4 = bool(model._meepsquared.get("nvfp4", False))
@@ -1521,7 +1588,8 @@ class TrainingJob:
             kwargs["liger"] = overrides.liger
         if overrides.milestone_engine == "vllm":
             kwargs["shared_vllm"] = self._shared_vllm_settings(max_length)
-        model, tokenizer = MeepLanguageModel.from_pretrained(self.model, **kwargs)
+        loader = MeepVisionModel if self.has_images() else MeepLanguageModel
+        model, tokenizer = loader.from_pretrained(self.model, **kwargs)
         if model._meepsquared.get("allocator_cap") and _mps.available():
             loading.append(Decision("allocator_cap", "allocator cap", model._meepsquared["allocator_cap"],
                                     f"{model._meepsquared['allocator_cap'] / 2**30:.1f} GiB", _MPS_CAP_REASON))
@@ -1581,15 +1649,17 @@ class TrainingJob:
             raise ValueError("overrides.vllm=True, and vLLM is not installed; "
                              "https://thinkube.org/meepsquared/grpo.html says which vLLM matches your PyTorch")
 
-    def _answers(self, kind: str, tokenizer, args: dict, decisions: list):
+    def _answers(self, kind: str, tokenizer, args: dict, decisions: list, images: Optional[str] = None):
         """Where SFT counts the loss: TRL's settings into args and the decision; returns meepsquared's turn markers or None.
 
         Prompt and completion pairs: TRL's completion-only loss. Conversations:
         TRL's assistant-only loss where TRL can mask the chat template, else
         meepsquared's train_on_responses_only with the turn markers read from the
         chat template (see meepsquared.chat_templates). Plain text: every token.
+        `images`, the data's column of images: TRL's assistant-only loss alone,
+        which its collator of images applies.
         """
-        from meepsquared import chat_templates
+        from meepsquared import _vision, chat_templates
 
         given = self.recipe.answers_only
         if kind == PLAIN_TEXT:
@@ -1604,6 +1674,10 @@ class TrainingJob:
         if kind == PAIRS:
             args["completion_only_loss"] = on
             how, why = "the completions only, by TRL's completion-only loss", "the prompt is context"
+        elif on and images is not None:
+            why = _vision.training_template(tokenizer)[1]
+            args["assistant_only_loss"] = True
+            how = "the answers only, by TRL's assistant-only loss"
         elif on:
             trl_ok, trl_why = chat_templates.trl_assistant_mask(tokenizer)
             if trl_ok:
@@ -1704,10 +1778,14 @@ class TrainingJob:
               args: dict) -> _Data:
         """SFT's data as preprocessed in `folder` (see meepsquared._preprocess), memory-mapped, after the check
         that the folder was made from this job's inputs."""
-        from meepsquared import _preprocess
+        from meepsquared import _preprocess, _vision
 
-        inputs = self._preprocess_inputs(tokenizer, kind, answer_args, markers, max_length)
+        images = _preprocess.report_of(folder).get("images")
+        inputs = self._preprocess_inputs(tokenizer, kind, answer_args, markers, max_length, images)
         train, eval_prepared, report = _preprocess.open_folder(folder, inputs)
+        if images is not None:
+            train = _vision.decoded(train, images)
+            eval_prepared = _vision.decoded(eval_prepared, images) if eval_prepared is not None else None
         if report["kind"] != kind:
             raise ValueError(f"preprocessed: {folder} holds {report['kind']}, and the job's data is {kind}")
         loading = self._loading(peft_model, tokenizer, train, eval_prepared, args)
@@ -1725,18 +1803,21 @@ class TrainingJob:
             eval_prepared = eval_prepared.remove_columns([c for c in eval_prepared.column_names
                                                           if c in _preprocess.FACT_COLUMNS])
         decision = Decision(**report["decision"])
-        return _Data(train, eval_prepared, loading, report["held"], kinds, weights, decision, report)
+        image_tokens = list(train[_vision.IMAGE_TOKENS]) if images is not None else None
+        return _Data(train, eval_prepared, loading, report["held"], kinds, weights, decision, report, image_tokens)
 
-    def _preprocess_inputs(self, tokenizer, kind: str, answer_args: dict, markers, max_length: int) -> dict:
+    def _preprocess_inputs(self, tokenizer, kind: str, answer_args: dict, markers, max_length: int,
+                           images: Optional[str] = None) -> dict:
         """The inputs that key this job's preprocessing (see meepsquared._preprocess.inputs), the data identified
-        without loading a file."""
+        without loading a file, unless it has images (the column `images`)."""
         from meepsquared import _preprocess
 
         def identity(data, split):
-            if isinstance(data, (str, os.PathLike)) and Path(data).exists():
+            if images is None and isinstance(data, (str, os.PathLike)) and Path(data).exists():
                 return _preprocess.data_identity(data, split, None)
             loaded = self._dataset()[0] if data is self.data else self._eval_dataset()[0]
-            return _preprocess.data_identity(data, split, loaded)
+            columns = data_format(loaded.column_names, self.task)[1] if images is not None else None
+            return _preprocess.data_identity(data, split, loaded, columns)
 
         return _preprocess.inputs(identity(self.data, self.split),
                                   identity(self.eval_data, self.eval_split) if self.eval_data is not None else None,
@@ -1760,11 +1841,15 @@ class TrainingJob:
         from trl import GRPOConfig, SFTConfig
 
         from meepsquared import (_allocator, _batches, _checkpointing, _compile, _data_checks, _liger, _milestones,
-                                 _moe, _mps, _preprocess, _selective, _sessions, _unified_memory, chat_templates)
-        from meepsquared.models import DEFAULT_TARGETS, MeepLanguageModel, _fused_wanted, keeps_examples_apart
+                                 _moe, _mps, _preprocess, _selective, _sessions, _unified_memory, _vision,
+                                 chat_templates)
+        from meepsquared.models import (DEFAULT_TARGETS, MeepLanguageModel, MeepVisionModel, _fused_wanted,
+                                        keeps_examples_apart)
 
         recipe, overrides = self.recipe, self.overrides
         output = self._output(self.model)
+        self._check_images()
+        images = self.has_images()
         # A resumed training: the first session's decisions, by name
         first = {d["name"]: d for d in self._first["decisions"]} if self._first is not None else None
         fit = self._fitting()
@@ -1818,6 +1903,13 @@ class TrainingJob:
         decisions.append(_decide("targets", "targets", recipe.targets, DEFAULT_TARGETS, ", ".join,
                                  "the attention and MLP projections"))
 
+        # LoRA on the vision layers, for data with images
+        if images:
+            decisions.append(_decide("vision_layers", "vision layers", recipe.vision_layers, False,
+                                     lambda on: "LoRA on their attention and MLP" if on else "frozen",
+                                     "the language layers learn from what they see; Recipe(vision_layers=True) trains "
+                                     "them too, for images unlike ordinary photos and documents"))
+
         # LoRA on the routed experts: PEFT's target_parameters, computed by meepsquared's routed LoRA
         expert_names, expert_stacks = _moe.expert_targets(model)
         if recipe.experts and not expert_stacks:
@@ -1838,18 +1930,19 @@ class TrainingJob:
 
         # The kernels auto mode would choose, before get_peft_model decides them
         fused_auto, fused_why = _fused_wanted(model)
-        attention = model.config._attn_implementation
+        attention = (model.config.get_text_config() if images else model.config)._attn_implementation
         compile_auto, compile_why = _compile.decision(model.config, attention)
         if device.type == "mps":
             compile_auto, compile_why = False, f"Apple's GPU (MPS): torch.compile's kernels are {_mps.TRITON_REASON}"
         elif device.type != "cuda":
             compile_auto, compile_why = False, "the model is not on a CUDA GPU"
-        peft_model = MeepLanguageModel.get_peft_model(
+        peft_model = (MeepVisionModel if images else MeepLanguageModel).get_peft_model(
             model, r=rank, lora_alpha=alpha, lora_dropout=dropout, target_modules=targets,
             use_gradient_checkpointing="auto",
             fused_lora=overrides.fused_lora if overrides.fused_lora is not None else "auto",
             compile_layers=overrides.compile_layers if overrides.compile_layers is not None else "auto",
-            **expert_targets)
+            **expert_targets, **({"finetune_vision_layers": True} if recipe.vision_layers else {}))
+        block_count = len(_vision.blocks(peft_model)) if recipe.vision_layers else 0
         decisions.append(_decide("fused_lora", "fused LoRA", overrides.fused_lora, fused_auto, _on_off,
                                  fused_why or "the model's MLP has a fused kernel"))
         decisions.append(_decide("compile_layers", "compile", overrides.compile_layers, compile_auto,
@@ -1932,10 +2025,11 @@ class TrainingJob:
         base_args = {"output_dir": output, "bf16": base_dtype == torch.bfloat16, "fp16": base_dtype == torch.float16,
                      "use_cpu": device.type == "cpu"}
         if self.task == "sft":
-            markers = self._answers(kind, tokenizer, answer_args, decisions)
+            markers = self._answers(kind, tokenizer, answer_args, decisions, report.get("images"))
             # The preprocessed data carries TRL's labels, built with assistant_only_loss where the plan says so;
-            # TRL refuses the setting itself on tokenized data, which it takes for not conversational
-            trainer_answer_args = {k: v for k, v in answer_args.items() if k != "assistant_only_loss"}
+            # TRL refuses the setting itself on tokenized data, which it takes for not conversational. Data with
+            # images is tokenized as it trains, and keeps the setting
+            trainer_answer_args = {k: v for k, v in answer_args.items() if images or k != "assistant_only_loss"}
             data = self._data(peft_model, tokenizer, folder, kind, markers, answer_args, max_length,
                               {**base_args, **trainer_answer_args,
                                **({"padding_free": overrides.padding_free} if overrides.padding_free is not None
@@ -2026,10 +2120,26 @@ class TrainingJob:
                                                            float_outputs=base_args["fp16"] or base_args["bf16"])
             return heads[batch]
 
+        # The vision blocks that train, measured on the images of the micro-batch with the most image tokens
+        towers = {}
+
+        def tower(micro: int, budget_rows: Optional[int]):
+            """The blocks' figures (an meepsquared._checkpointing.TowerFigures), None when they do not train."""
+            if not block_count:
+                return None
+            most = _vision.fullest(laid_out(micro, budget_rows).trained, data.image_tokens)
+            if not most:
+                raise ValueError("recipe.vision_layers=True: none of the examples this job trains has an image")
+            if most not in towers:
+                towers[most] = _checkpointing.measure_tower(peft_model, most)
+            return towers[most]
+
         def fits(micro: int, budget_rows: Optional[int]) -> bool:
             try:
                 every, per_layer, free, total = measurement(micro, budget_rows)
                 needed = head(micro, budget_rows)
+                if block_count:
+                    needed += tower(micro, budget_rows).every
             except (torch.OutOfMemoryError, RuntimeError) as error:
                 # A batch whose measurement itself overflows the allocator's cap does not fit
                 if not _mps.out_of_memory(error):
@@ -2109,8 +2219,10 @@ class TrainingJob:
             figures = _measure_figures(peft_model, shape(micro, slots), every, per_layer, compiled)
             usable = free - reserved(total) - trained_bytes - head(micro, slots)
             margin_bytes = _checkpointing.margin(device, free, total)
-            auto_layout = _checkpointing.choose(usable, margin_bytes, figures.per_layer, figures.per_selective,
-                                                figures.times, layer_count)
+            tower_figures = tower(micro, slots)
+            auto_layout = (_checkpointing.choose(usable, margin_bytes, figures.per_layer, figures.per_selective,
+                                                 figures.times, layer_count) if tower_figures is None
+                           else _checkpointing.choose_with_tower(usable, margin_bytes, figures, tower_figures))
             checkpointed_auto, selective_auto = auto_layout.whole, auto_layout.selective
             free_bytes = free
             micro_why = (f"the largest share of {share} that fits with every layer checkpointed: "
@@ -2130,16 +2242,19 @@ class TrainingJob:
         whole_auto, whole_why = checkpointed_auto, checkpoint_why
         if first is not None and first["checkpointed_layers"]["value"] is not None:
             layout = _checkpointing.Recompute(first["checkpointed_layers"]["value"],
-                                              first["selective_layers"]["value"] or 0)
+                                              first["selective_layers"]["value"] or 0,
+                                              first["vision_blocks"]["value"] if block_count else None)
         elif overrides.checkpointed_layers is not None:
             layout = _checkpointing.Recompute(overrides.checkpointed_layers, overrides.selective_layers or 0)
         elif overrides.selective_layers is not None:
             # The user's selective layers, and as few recomputed whole as the memory needs beside them
-            whole_auto = _checkpointing.fewest_whole(usable, margin_bytes, figures.per_layer, figures.per_selective,
+            # and every vision block
+            beside = usable - (tower_figures.every if tower_figures is not None else 0)
+            whole_auto = _checkpointing.fewest_whole(beside, margin_bytes, figures.per_layer, figures.per_selective,
                                                      layer_count, overrides.selective_layers)
             whole_why = (f"the fewest layers recomputed whole that fit with {overrides.selective_layers} "
                          f"selective; {checkpoint_why}")
-            layout = _checkpointing.Recompute(whole_auto, overrides.selective_layers)
+            layout = _checkpointing.Recompute(whole_auto, overrides.selective_layers, block_count or None)
         elif fit.swap:
             # Swapping, the least memory: every layer recomputed whole
             layout = _checkpointing.Recompute(layer_count, 0)
@@ -2164,6 +2279,14 @@ class TrainingJob:
                                                       "of their products",
                                  "checkpointed_layers given by hand: the other layers keep everything"
                                  if overrides.selective_layers is None else ""))
+
+        def blocks_decision(layout, why: str) -> Decision:
+            recomputed = _checkpointing.tower_blocks(layout, block_count)
+            return Decision("vision_blocks", "vision blocks", recomputed,
+                            f"{recomputed} of {block_count} vision blocks recompute", why)
+
+        if block_count:
+            decisions.append(blocks_decision(layout, tower_figures.text() if measure else "not measured"))
         if by_tokens:
             def micro_text(rows) -> str:
                 if rows is None:
@@ -2205,12 +2328,14 @@ class TrainingJob:
         schedule = recipe.schedule if recipe.schedule is not None else SCHEDULE
         decisions.append(Decision("max_length", "tokens", max_length,
                                   f"up to {max_length} per example"
-                                  + (", prompt and completion" if self.task == "grpo" else ""),
+                                  + (", prompt and completion" if self.task == "grpo" else "")
+                                  + (", its images counted" if images else ""),
                                   "as given" if recipe.max_length is not None else fit.length_reason))
         if self.task == "grpo":
             decisions.append(_decide("generations", "generations", recipe.generations, generations, str,
                                      "TRL's default"))
         decisions.append(Decision("data", "data", source, f"{source}: {rows:,} rows of {kind}"
+                                  + (" with images" if images else "")
                                   + (f", {held:,} of them held out for evaluation" if held else "")))
         decisions.append(Decision("output", "output", output, output,
                                   "as given" if self.output is not None else "named after the model and the task"))
@@ -2240,6 +2365,8 @@ class TrainingJob:
             # from_pretrained decided whether the model can train padding-free, and why not
             padding_free_auto = model._meepsquared["padding_free"]
             refusal = model._meepsquared.get("padding_free_reason")
+            if images:
+                padding_free_auto, refusal = False, "batches with images are padded"
             if overrides.padding_free and not padding_free_auto:
                 raise ValueError(f"overrides.padding_free=True, and this model cannot train padding-free: {refusal}")
             if overrides.padding_free is not None:
@@ -2376,24 +2503,40 @@ class TrainingJob:
                                                              not loading.padded, loading.multiple)
             largest = max(trained_shapes, key=lambda s: s.tokens)
             median = _checkpointing.median_batch(trained_shapes)
+            inputs_of = _sessions.language_model_inputs
+            if images:
+                # The job's own micro-batches: with images, a batch cannot be made from its lengths alone
+                def inputs_of(batch, device):
+                    return batch.inputs(trainer.data_collator, device)
+
+                batches = [batch for batch in laid_out(micro, slots).trained if batch]
+                largest = _vision.timed_batch(prepared, batches, trained_shapes, largest, data.image_tokens, bound=True)
+                median = _vision.timed_batch(prepared, batches, trained_shapes, median, data.image_tokens)
             mean = _checkpointing.mean_tokens(trained_shapes)
             eval_largest = eval_median = None
             eval_mean = 0.0
             if evaluations:
                 # The evaluation's batches: `micro` consecutive rows each, as its sequential loader takes them
                 eval_lengths = _batches.lengths(eval_prepared, max_length)
-                eval_shapes = _checkpointing.batch_shapes(
-                    [range(start, min(start + micro, len(eval_lengths)))
-                     for start in range(0, len(eval_lengths), micro)],
-                    eval_lengths, not loading.padded, loading.multiple)
+                eval_batches_of = [range(start, min(start + micro, len(eval_lengths)))
+                                   for start in range(0, len(eval_lengths), micro)]
+                eval_shapes = _checkpointing.batch_shapes(eval_batches_of, eval_lengths, not loading.padded,
+                                                          loading.multiple)
                 eval_largest = max(eval_shapes, key=lambda s: s.tokens)
                 eval_median = _checkpointing.median_batch(eval_shapes)
                 eval_mean = _checkpointing.mean_tokens(eval_shapes)
+                if images:
+                    eval_images = list(eval_prepared[_vision.IMAGE_TOKENS])
+                    eval_largest = _vision.timed_batch(eval_prepared, eval_batches_of, eval_shapes, eval_largest,
+                                                       eval_images, bound=True)
+                    eval_median = _vision.timed_batch(eval_prepared, eval_batches_of, eval_shapes, eval_median,
+                                                      eval_images)
             # The steps on the largest micro-batch are also the check of the memory decision: their real peak
             # against the budget. A peak over it puts more layers to recompute whole and times again.
             timing, layout, corrected = _timed_steps_fitting(
                 trainer, peft_model, largest, accumulation, timed, eval_largest, layout, figures, layer_count,
-                device, overrides.checkpointed_layers is not None, None if fit.swap else margin_bytes)
+                device, overrides.checkpointed_layers is not None, None if fit.swap else margin_bytes, inputs_of,
+                block_count)
             if corrected:
                 for i, d in enumerate(decisions):
                     if d.name == "checkpointed_layers":
@@ -2402,9 +2545,11 @@ class TrainingJob:
                     elif d.name == "selective_layers":
                         decisions[i] = Decision(d.name, d.label, layout.selective, layers_text(layout.selective),
                                                 d.reason)
+                    elif d.name == "vision_blocks":
+                        decisions[i] = blocks_decision(layout, f"before the check: {d.text}, {d.reason}")
             small = None
             if median.tokens != largest.tokens or (eval_median is not None and eval_median.tokens != eval_largest.tokens):
-                small = _sessions.time_steps(trainer, median, accumulation, timed, eval_median)
+                small = _sessions.time_steps(trainer, median, accumulation, timed, eval_median, inputs_of)
             small = small or timing
             seconds_per_step = _sessions.on_the_line(median.tokens, small.step_seconds, largest.tokens,
                                                      timing.step_seconds, mean)
@@ -2532,14 +2677,14 @@ _MPS_CAP_REASON = ("what macOS gives without swapping (free, file-backed and pur
 TIMING_ATTEMPTS = 10
 
 # The plan's lines a resumed training takes from its first session's plan, which measured and timed them
-RESUMED = ("micro_batch", "checkpointed_layers", "selective_layers", "duration", "memory", "milestones")
+RESUMED = ("micro_batch", "checkpointed_layers", "selective_layers", "vision_blocks", "duration", "memory", "milestones")
 
 # The order of the plan's lines: how the model runs, then how it learns, then what it learns from
 ORDER = ["gpus", "method", "fit", "loading", "allocator_cap", "weights", "attention", "padding_free", "liger", "fused_lora", "compile_layers",
-         "checkpointed_layers", "selective_layers", "allocator", "vllm", "tokens_per_update", "effective_batch",
+         "checkpointed_layers", "selective_layers", "vision_blocks", "allocator", "vllm", "tokens_per_update", "effective_batch",
          "micro_batch",
          "accumulation", "order", "rank",
-         "alpha", "dropout", "targets", "experts", "optimizer", "learning_rate", "schedule", "warmup_steps",
+         "alpha", "dropout", "targets", "vision_layers", "experts", "optimizer", "learning_rate", "schedule", "warmup_steps",
          "max_grad_norm", "weight_decay", "length", "duration", "shares", "memory", "measurements", "evaluation", "milestones",
          "milestone_weights", "milestone_engine",
          "data_checks",
@@ -2605,7 +2750,8 @@ def _liger_text(args) -> str:
 
 
 def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: int, eval_shape, layout, figures,
-                         layer_count: int, device, layout_given: bool, margin: Optional[int], inputs_of=None):
+                         layer_count: int, device, layout_given: bool, margin: Optional[int], inputs_of=None,
+                         block_count: int = 0):
     """Time the steps on the largest micro-batch (meepsquared._sessions.time_steps) and check their real peak
     against the memory.
 
@@ -2618,7 +2764,8 @@ def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: i
     timed the same way, until none is left between. A layout given by hand
     is not changed: the error says what happened. Returns (timing, layout,
     text), the text saying what was corrected, "" when nothing. inputs_of: how a batch of a shape is made (see
-    meepsquared._sessions.time_steps), a language model's when None.
+    meepsquared._sessions.time_steps), a language model's when None. block_count: the vision blocks that train; the
+    first layout that does not fit is timed again with all of them recomputed, before any more layers.
     """
     import torch
 
@@ -2671,13 +2818,22 @@ def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: i
         if layout_given:
             raise RuntimeError(f"{found}, with the layout given by hand ({layout.text(layer_count)}); checkpoint more "
                                "layers, lower the micro-batch or recipe.max_length, or use method='qlora'")
+        if fitting is None and _checkpointing.tower_blocks(layout, block_count) < block_count:
+            failed = None
+            layout = dataclasses.replace(layout, tower=block_count)
+            _checkpointing.set_checkpointed(peft_model, layout)
+            peft_model._meepsquared_gradient_checkpointing = layout
+            peft_model._meepsquared_checkpointed_layers = layout
+            corrected += (("; " if corrected else "")
+                          + f"{found}: {block_count} of {block_count} vision blocks recompute, timed again")
+            continue
         if fitting is None and failed >= layer_count:
             raise RuntimeError(f"{found}, with every layer recomputed whole: the micro-batch ({shape.text()}) does "
                                "not fit; lower recipe.max_length or the batch, or use method='qlora'")
         whole = max(whole, failed + 1)
         if fitting is not None and whole >= fitting[0]:
             break
-        layout = _checkpointing.Recompute(whole, min(layout.selective, layer_count - whole))
+        layout = dataclasses.replace(layout, whole=whole, selective=min(layout.selective, layer_count - whole))
         _checkpointing.set_checkpointed(peft_model, layout)
         peft_model._meepsquared_gradient_checkpointing = layout
         peft_model._meepsquared_checkpointed_layers = layout

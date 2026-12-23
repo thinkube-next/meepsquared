@@ -86,6 +86,7 @@ What a training job does not do: FSDP2 and a model spread over several GPUs (und
 | `weight_decay` | `0.0`, TRL's config's default | The optimizer's weight decay.
 | `experts` | `False` | `True`: LoRA on every expert stack of a mixture of experts too, computed on the tokens routed to each expert. Takes no `dropout`; refused for a model without expert stacks. See xref:mixture-of-experts.adoc[Mixture of experts].
 | `answers_only` | on for conversations and prompt and completion pairs | SFT only: the loss on the answers alone, by TRL's assistant-only or completion-only loss, or by `train_on_responses_only` with markers read from the chat template. `True` on plain text is refused. See xref:training-job.adoc#_the_loss_on_the_answers[Training jobs].
+| `vision_layers` | `False` | SFT on data with images only. `True`: LoRA on the attention and the MLP of the vision layers too. See xref:images.adoc[Images].
 | `generations` | TRL's default | GRPO only: completions per prompt (TRL's `num_generations`).
 | `max_completion_length` | TRL's default | GRPO only: tokens per completion; less than `max_length`.
 | `temperature`, `top_p`, `top_k` | TRL's defaults | GRPO only: the sampling of the completions; `top_k=0` sets no limit.

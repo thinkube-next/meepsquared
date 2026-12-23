@@ -4,11 +4,31 @@
 _Training a model on conversations with images: its language layers, and its vision layers when you ask for them._
 
 .TL;DR
-Load the model with `m2.MeepVisionModel` and train with TRL's `SFTTrainer` on a dataset with an `images` column. LoRA trains the language layers; `finetune_vision_layers=True` trains the vision layers too. Qwen 3.5 only, in bfloat16 or in 4 bits.
-
-== A training
+Give `m2.TrainingJob` a dataset with an `images` column, or load the model with `m2.MeepVisionModel` and use TRL's `SFTTrainer`. LoRA trains the language layers; `vision_layers=True` trains the vision layers too. Qwen 3.5 only, in bfloat16 or in 4 bits.
 
 Install the package with its image support: `pip install "meepsquared[vision]"`, and torchvision from the same index as your PyTorch.
+
+== The data
+
+Each row of the dataset holds its images in a column named `images` (a list) or `image` (one image), of the type `datasets.Image`. The conversation is in `messages`, or in `prompt` and `completion`. TRL puts the images in the conversation and prepares each batch as it is used.
+
+== A training job
+
+[source,python]
+----
+import meepsquared as m2
+
+job = m2.TrainingJob(model="Qwen/Qwen3.5-4B", data="photos.parquet", epochs=1,
+                     recipe=m2.Recipe(max_length=2048))
+print(job.plan())
+job.train().save("merged", merged=True)
+----
+
+The data is a dataset id, a `.parquet` file or a loaded `datasets.Dataset`. A JSON file cannot hold images, and a column of file names is refused. The job loads the model with its vision layers, checks the data, measures the memory, and counts the loss on the answers only. `Recipe(vision_layers=True)` trains the vision layers too. The other settings are those of xref:training-job.adoc[Training jobs].
+
+The preprocessing keeps the conversations and the images, and counts the tokens of each row. The plan's steps are timed on the job's own images.
+
+== With TRL's trainer
 
 [source,python]
 ----
@@ -28,15 +48,13 @@ trainer.train()
 model.save_pretrained_merged("merged", processor)
 ----
 
-Each row of the dataset holds its images in a column named `images` (a list) or `image` (one image), and the conversation in `messages`. TRL puts the images in the conversation and prepares each batch as it is used. `assistant_only_loss=True` counts the loss on the answers only.
-
-`TrainingJob` does not take images; use the trainer as above.
+`assistant_only_loss=True` counts the loss on the answers only.
 
 == Training the vision layers
 
 The vision layers turn an image into features; the language layers read the features and write the answer. By default only the language layers train. That is enough when the model already sees what matters in your images, and the answers are what is new.
 
-When your images differ from ordinary photos and documents, such as medical scans or satellite images, train the vision layers too:
+When your images differ from ordinary photos and documents, such as medical scans or satellite images, train the vision layers too: `Recipe(vision_layers=True)` in a training job, or
 
 [source,python]
 ----
@@ -49,7 +67,7 @@ Training the vision layers takes more memory and time. The training data must ha
 
 == Length
 
-An image takes as many tokens as the processor gives it: more for a larger image. An example is never cut, because a cut could fall inside an image or remove the answer. When the trainer is built, Meep² computes the length of each example, images included, and refuses the data if one is longer than `max_length` in the config, or `max_seq_length` of the model when the config gives none. The error names the first such rows. Make the images smaller, or raise the limit.
+An image takes as many tokens as the processor gives it: more for a larger image. An example is never cut, because a cut could fall inside an image or remove the answer. When the trainer is built, Meep² computes the length of each example, images included, and refuses the data if one is longer than `max_length` in the config, or `max_seq_length` of the model when the config gives none. A training job does the same with `Recipe(max_length=...)`, 1024 unless you set it. The error names the first such rows. Make the images smaller, or raise the limit.
 
 == Memory
 
@@ -62,3 +80,4 @@ Batches with images are padded: padding-free batches and packing are for text.
 * Model types other than Qwen 3.5.
 * The FP8 and NVFP4 methods, and weights shared with vLLM.
 * GRPO on images, and streamed datasets with images.
+* In a training job: a batch counted in tokens (`tokens_per_update`), and `milestone_eval`, whose questions are text.

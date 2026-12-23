@@ -100,6 +100,9 @@ def test_yaml_reads_a_learning_rate_with_an_exponent(tmp_path):
     ({"model": "m", "data": "d", "recipe": {"tokens_per_update": 8192, "effective_batch": 8}},
      "tokens_per_update=8192 and effective_batch=8 both state the batch"),
     ({"model": "m", "data": "d", "recipe": {"tokens_per_update": 0}}, "tokens_per_update"),
+    ({"model": "m", "data": "d", "recipe": {"vision_layers": "yes"}}, "vision_layers"),
+    ({"model": "m", "data": "d", "task": "grpo", "rewards": ["json:dumps"], "recipe": {"vision_layers": True}},
+     "SFT setting"),
     ({"model": "m", "data": "d", "recipe": {"tokens_per_update": "lots"}}, "'auto' or a positive number"),
     ({"model": "m", "data": "d", "task": "grpo", "rewards": ["json:dumps"], "recipe": {"tokens_per_update": 8192}},
      "SFT setting"),
@@ -253,6 +256,13 @@ def test_data_formats():
     assert job_module.data_format(["prompt", "answer"], "grpo") == ("prompts", ["prompt", "answer"])
     with pytest.raises(ValueError, match="'messages'"):
         job_module.data_format(["question"], "sft")
+    # Images are kept beside a conversation or a pair, and refused elsewhere
+    assert job_module.data_format(["images", "messages", "id"], "sft")[1] == ["messages", "images"]
+    assert job_module.data_format(["image", "prompt", "completion"], "sft")[1] == ["prompt", "completion", "image"]
+    with pytest.raises(ValueError, match="with images, SFT takes conversations"):
+        job_module.data_format(["images", "text"], "sft")
+    with pytest.raises(NotImplementedError, match="GRPO trains on text"):
+        job_module.data_format(["images", "prompt"], "grpo")
 
 
 def test_plan_decides_without_training(tiny_model, tokenizer, tmp_path, monkeypatch):

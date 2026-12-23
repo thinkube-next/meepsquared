@@ -219,7 +219,11 @@ def _image_lengths(trainer, longest: int) -> tuple:
     from meepsquared import _vision
 
     def checked(data, name: str) -> tuple:
-        lengths, image_tokens = _vision.example_tokens(data, trainer.processing_class, trainer.chat_template)
+        if {_vision.TOKENS, _vision.IMAGE_TOKENS} <= set(data.column_names):
+            # A TrainingJob's data, counted as it was preprocessed
+            lengths, image_tokens = list(data[_vision.TOKENS]), list(data[_vision.IMAGE_TOKENS])
+        else:
+            lengths, image_tokens = _vision.example_tokens(data, trainer.processing_class, trainer.chat_template)
         _vision.check_lengths(lengths, longest, name)
         return lengths, image_tokens
 

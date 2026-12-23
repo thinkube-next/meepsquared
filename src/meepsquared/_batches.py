@@ -60,13 +60,18 @@ from torch.utils.data import DataLoader, Sampler
 
 
 def lengths(dataset, max_length: int) -> list:
-    """The tokens of each example of a tokenized datasets.Dataset, cut to max_length as the collator cuts them."""
+    """The tokens of each example of a tokenized datasets.Dataset, cut to max_length as the collator cuts them; of
+    data with images, the tokens counted as it was preprocessed, none longer (see meepsquared._vision)."""
     import datasets
     import pyarrow.compute as pc
+
+    from meepsquared import _vision
 
     if not isinstance(dataset, datasets.Dataset):
         raise TypeError(f"meepsquared lays out the batches of a datasets.Dataset with tokenized examples, not "
                         f"{type(dataset).__name__}")
+    if _vision.TOKENS in dataset.column_names:
+        return list(dataset[_vision.TOKENS])
     if "input_ids" not in dataset.column_names:
         raise ValueError(f"meepsquared lays out the batches from the tokenized examples ('input_ids'); the dataset has "
                          f"{dataset.column_names}")
