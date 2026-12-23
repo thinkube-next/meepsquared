@@ -94,7 +94,7 @@ A process that trains a model on one GPU uses that GPU only, never `nn.DataParal
 
 == Several machines, such as two DGX Sparks
 
-Training across two machines is not tested yet. Everything on this page was measured on two RTX 3090 in one machine.
+Everything on this page was measured on two RTX 3090 in one machine.
 
 Two DGX Sparks are two machines, linked by their ConnectX-7 network ports. A training across them is a multi-node launch, `torchrun --nnodes 2` on each Spark with the address of the first, and the gradients (DDP) or the weights (FSDP2) cross that network through NCCL. Meep² trains with TRL and Accelerate, which support multi-node DDP and FSDP2, and adds nothing specific to one node, so these are expected to work; a layer split is not, since it spreads one model over the GPUs of one process.
 
