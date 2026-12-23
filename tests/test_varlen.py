@@ -177,6 +177,19 @@ def test_a_padded_batch_is_unpadded_and_put_back(stand_in, side):
         assert (out[row][~kept] == 0).all()
 
 
+def test_layers_that_reuse_keys_take_a_padding_mask(stand_in, tiny_gemma4):
+    """Gemma 4's last layers reuse earlier layers' keys and values: a padded row gets the logits it gets alone."""
+    _varlen.register()
+    tiny_gemma4.set_attn_implementation(NAME)
+    _varlen.prepare(tiny_gemma4)
+    ids = torch.tensor([[3, 4, 5, 6, 7, 8], [5, 3, 8, 1, 1, 1]])
+    mask = torch.tensor([[1] * 6, [1, 1, 1, 0, 0, 0]])
+    with torch.no_grad():
+        padded = tiny_gemma4(input_ids=ids, attention_mask=mask, use_cache=False).logits
+        alone = tiny_gemma4(input_ids=ids[1:, :3], use_cache=False).logits
+    torch.testing.assert_close(padded[1, :3], alone[0], atol=1e-5, rtol=1e-5)
+
+
 def test_rows_without_padding_are_each_one_sequence(stand_in):
     module = types.SimpleNamespace(is_causal=True)
     q, k, v = _inputs(batch=2, length=4)

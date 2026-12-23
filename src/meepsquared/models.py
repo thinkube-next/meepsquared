@@ -455,6 +455,8 @@ class MeepLanguageModel:
         tokenizer = AutoProcessor.from_pretrained(model_name, **hub) if vision else load_tokenizer(model_name, **hub)
         if vision:
             _vision.prepare(model)
+        if attn_implementation == _varlen.NAME:
+            _varlen.prepare(model)
         if liger:
             _liger.prepare(model, loss_chunk_budget)
         model.max_seq_length = max_seq_length

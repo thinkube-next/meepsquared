@@ -226,6 +226,24 @@ def attention_forward(module, query, key, value, attention_mask, dropout: float 
     return out.view(batch, query_length, heads, -1), None
 
 
+def prepare(model) -> None:
+    """Let a model whose last layers reuse the keys and values of earlier ones (Gemma 4's small models) take padded
+    batches: before those layers it slices the queries of its masks, which are 4D for it. The mask of this attention
+    is 2D, over the keys, and finds the queries by itself (see _padded)."""
+    decoder = model.get_decoder()
+    slice_inputs = getattr(decoder, "_maybe_slice_kv_shared_inputs", None)
+    if slice_inputs is None:
+        return
+
+    @functools.wraps(slice_inputs)
+    def with_masks_whole(hidden_states, per_layer_inputs, position_embeddings, causal_mask_mapping, *args, **kwargs):
+        *sliced, _ = slice_inputs(hidden_states, per_layer_inputs, position_embeddings,
+                                  dict.fromkeys(causal_mask_mapping), *args, **kwargs)
+        return (*sliced, causal_mask_mapping)
+
+    decoder._maybe_slice_kv_shared_inputs = with_masks_whole
+
+
 @functools.lru_cache(maxsize=None)
 def register() -> None:
     """NAME as an attention implementation of Transformers, with FlashAttention's mask function.
