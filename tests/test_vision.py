@@ -140,6 +140,17 @@ def test_the_language_model_learns_and_the_tower_does_not(model, processor, data
     assert features and all(f.grad_fn is None for f in features)
 
 
+def test_the_language_model_alone_keeps_no_cache_in_training(model):
+    """The memory measurement runs the language model by itself, which reads its own config."""
+    peft = adapted(model)
+    ids = torch.zeros((1, 4), dtype=torch.long)
+    assert _checkpointing.trunk(peft)(input_ids=ids).cache is None
+    MeepVisionModel.for_inference(peft)
+    assert _checkpointing.trunk(peft)(input_ids=ids).cache is not None
+    MeepVisionModel.for_training(peft)
+    assert _checkpointing.trunk(peft)(input_ids=ids).cache is None
+
+
 def test_the_answer_depends_on_the_image(model, processor, data, tmp_path):
     t = trainer(adapted(model), processor, data, tmp_path)
     batch = t.data_collator([data[0]])

@@ -227,6 +227,13 @@ def pad_token_for(tokenizer) -> str:
     return tokenizer.eos_token
 
 
+def _use_cache(model, on: bool) -> None:
+    """The key-value cache on or off, for the model and for its language model alone, which reads its own part of a
+    multimodal model's config."""
+    model.config.use_cache = on
+    _text_config(model.config).use_cache = on
+
+
 def _dtype(dtype: Optional[torch.dtype]) -> torch.dtype:
     if dtype is not None:
         return dtype
@@ -557,7 +564,7 @@ class MeepLanguageModel:
         # A 4-bit model is not passed through PEFT's prepare_model_for_kbit_training:
         # it turns the norms to float32, which costs memory and speed and changes
         # the dtype every layer computes in
-        model.config.use_cache = False
+        _use_cache(model, False)
         peft_model = get_peft_model(model, config)
         _adapters_off_fp8(peft_model)
         peft_model._meepsquared_gradient_checkpointing = use_gradient_checkpointing
@@ -606,7 +613,7 @@ class MeepLanguageModel:
         _compile.uncompiled(model)
         if getattr(model, "is_gradient_checkpointing", False):
             model.gradient_checkpointing_disable()
-        model.config.use_cache = True
+        _use_cache(model, True)
         return model
 
     @staticmethod
@@ -627,7 +634,7 @@ class MeepLanguageModel:
         layout = (measured if setting in _checkpointing.AUTO and measured is not None
                   else _checkpointing.recompute(setting, total))
         _checkpointing.set_checkpointed(model, layout)
-        model.config.use_cache = False
+        _use_cache(model, False)
         return model
 
 
