@@ -36,7 +36,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+# Training on images; the image processors also need the torchvision built for the environment's PyTorch
+vision = ["pillow>=11"]
+test = ["pytest>=8", "pillow>=11"]
 
 [project.scripts]
 meepsquared = "meepsquared.cli:main"

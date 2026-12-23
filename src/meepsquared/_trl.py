@@ -10,11 +10,12 @@ from the model unless its config gives them:
   sequence, with position ids that restart at each example, so no compute
   goes to padding. from_pretrained decides whether the model can train that
   way (models.padding_free_ok).
-- gradient_checkpointing: as get_peft_model's use_gradient_checkpointing set it.
+- activation_checkpointing (Transformers' older name for it, gradient_checkpointing,
+  is kept equal): as get_peft_model's use_gradient_checkpointing set it.
   With some layers checkpointed (a number, a fraction, "selective", or "auto",
   which measures, once the trainer has tokenized the data, what a micro-batch
   of the data's longest examples needs; see measured_shape), meepsquared sets the layers
-  and the Trainer is told gradient_checkpointing=False, as it would otherwise
+  and the Trainer is told activation_checkpointing=False, as it would otherwise
   checkpoint every layer again in train(). Where a layer may be recomputed
   selectively, Liger's rotary embedding is left off: its kernel rotates q and
   k in place, over the projection outputs such a layer keeps.
@@ -56,6 +57,17 @@ from meepsquared import _checkpointing
 _GIVEN = "_meepsquared_given"
 # Padded batches of a model with compiled layers are padded to a multiple of this
 COMPILED_PAD_MULTIPLE = 128
+# Transformers' name for the setting its Trainer reads in train(), and the older name, which TRL reads
+_CHECKPOINTING_NAMES = {"activation_checkpointing": "gradient_checkpointing",
+                        "activation_checkpointing_kwargs": "gradient_checkpointing_kwargs"}
+
+
+def _set_checkpointing(args, on: bool, kwargs=None) -> None:
+    """Whether the Trainer checkpoints every layer in train(), under both names: Transformers makes them equal only
+    when the config is built. `kwargs`, when given, are the checkpoint function's."""
+    args.activation_checkpointing = args.gradient_checkpointing = on
+    if kwargs is not None:
+        args.activation_checkpointing_kwargs = args.gradient_checkpointing_kwargs = kwargs
 
 
 def _cut(example: dict, max_length: int) -> dict:
@@ -108,7 +120,7 @@ def example_lengths(dataset) -> list:
     return pc.list_value_length(dataset.data.column("input_ids")).to_pylist()
 
 
-def measured_shape(trainer, kind: str, max_length: int) -> tuple:
+def measured_shape(trainer, kind: str, max_length: int, lengths=None) -> tuple:
     """(shape, text): the batch auto mode measures for a trainer of the caller's own, and its name for the line
     printed.
 
@@ -122,14 +134,17 @@ def measured_shape(trainer, kind: str, max_length: int) -> tuple:
     to max_length there, TRL 1.x leaves them to the collator (CutToLength), so
     the lengths are cut here. A streamed dataset gives no lengths, and GRPO's
     sequences are prompts plus generated completions: both are measured at
-    their bound, the micro-batch by max_length.
+    their bound, the micro-batch by max_length. `lengths` are given for data
+    with images, which TRL tokenizes as it trains (see meepsquared._vision).
     """
     from datasets import Dataset
 
     args = trainer.args
     micro = args.per_device_train_batch_size
     if kind == "sft" and isinstance(trainer.train_dataset, Dataset):
-        shape = _checkpointing.longest_examples(example_lengths(trainer.train_dataset), micro, max_length,
+        if lengths is None:
+            lengths = example_lengths(trainer.train_dataset)
+        shape = _checkpointing.longest_examples(lengths, micro, max_length,
                                                 bool(args.padding_free), args.pad_to_multiple_of)
         count = len(shape.lengths) if shape.lengths is not None else shape.rows
         return shape, (f"the data's {count} longest examples, {shape.text()}: the bound, as the trainer orders its "
@@ -172,6 +187,46 @@ def _fsdp_settings(args, given) -> None:
                          "the model is loaded in BF16")
 
 
+def _with_images(bound, info, kind: str) -> bool:
+    """Whether the trainer's data holds images; refused where meepsquared does not train on them."""
+    from datasets import Dataset
+
+    from meepsquared import _vision
+
+    data = bound.arguments.get("train_dataset")
+    columns = getattr(data, "column_names", None)
+    if not isinstance(columns, list) or _vision.image_column(columns) is None:
+        return False
+    if not info.get("vision"):
+        raise ValueError("the training data has images, and the model was loaded without its vision tower; load it "
+                         "with MeepVisionModel.from_pretrained")
+    if kind != "sft":
+        raise NotImplementedError("meepsquared trains on images with SFTTrainer, not GRPOTrainer")
+    if not isinstance(data, Dataset):
+        raise ValueError(f"data with images is a datasets.Dataset, whose examples are measured before the training, "
+                         f"not {type(data).__name__}")
+    return True
+
+
+def _image_lengths(trainer, longest: int) -> list:
+    """The token counts of the training data's examples, once every example, evaluation too, is found to fit."""
+    from datasets import Dataset
+
+    from meepsquared import _vision
+
+    def checked(data, name: str) -> list:
+        lengths = _vision.example_lengths(data, trainer.processing_class, trainer.chat_template)
+        _vision.check_lengths(lengths, longest, name)
+        return lengths
+
+    evaluation = trainer.eval_dataset
+    sets = evaluation if isinstance(evaluation, dict) else {"evaluation data": evaluation}
+    for name, data in sets.items():
+        if isinstance(data, Dataset) and _vision.image_column(data.column_names) is not None:
+            checked(data, name)
+    return checked(trainer.train_dataset, "training data")
+
+
 def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
     if getattr(trainer_cls.__init__, "_meepsquared", False):
         return
@@ -181,7 +236,8 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
     @functools.wraps(config_init)
     def config_init_recording(self, *args, **kwargs):
         config_init(self, *args, **kwargs)
-        object.__setattr__(self, _GIVEN, set(kwargs))
+        # A setting given under either of its names is recorded under the older one
+        object.__setattr__(self, _GIVEN, {_CHECKPOINTING_NAMES.get(name, name) for name in kwargs})
 
     config_cls.__init__ = config_init_recording
 
@@ -193,14 +249,20 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
         bound = signature.bind(*call_args, **call_kwargs)
         model, args = bound.arguments.get("model"), bound.arguments.get("args")
         info = getattr(model, "_meepsquared", None)
-        cut_to = None
+        cut_to, images, longest = None, False, None
         if info is not None:
             if args is None:
                 name = str(model.config._name_or_path).rstrip("/").split("/")[-1]
                 args = bound.arguments["args"] = config_cls(output_dir=f"{name}-{kind.upper()}")
             given = getattr(args, _GIVEN, set())
+            images = _with_images(bound, info, kind)
+            if images:
+                # An example with images is never cut (see meepsquared._vision): its length is checked instead
+                longest = args.max_length if "max_length" in given else None
+                longest = model.max_seq_length if longest is None else longest
+                args.max_length = None
             if kind == "sft" and "padding_free" not in given:
-                args.padding_free = info["padding_free"]
+                args.padding_free = info["padding_free"] and not images
             if (kind == "sft" and trl_1 and args.padding_free and not args.packing
                     and args.max_length is not None):
                 # Set by meepsquared or given in the config alike: TRL 1.x refuses the pair
@@ -251,9 +313,8 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
             checkpointing = getattr(model, "_meepsquared_gradient_checkpointing", None)
             if checkpointing is True or checkpointing is False or checkpointing is None:
                 if checkpointing is not None and "gradient_checkpointing" not in given:
-                    args.gradient_checkpointing = checkpointing
-                    if checkpointing and "gradient_checkpointing_kwargs" not in given:
-                        args.gradient_checkpointing_kwargs = {"use_reentrant": False}
+                    default = checkpointing and "gradient_checkpointing_kwargs" not in given
+                    _set_checkpointing(args, checkpointing, {"use_reentrant": False} if default else None)
                 elif checkpointing and not args.gradient_checkpointing:
                     # The config turns off what get_peft_model turned on
                     model.gradient_checkpointing_disable()
@@ -263,7 +324,7 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
                 if given & {"gradient_checkpointing", "gradient_checkpointing_kwargs"}:
                     raise ValueError(f"use_gradient_checkpointing={checkpointing!r} sets the checkpointed layers "
                                      "itself; leave gradient_checkpointing out of the config")
-                args.gradient_checkpointing = False
+                _set_checkpointing(args, False)
                 if checkpointing in _checkpointing.AUTO and (getattr(args, "fsdp", None) or info.get("split")):
                     raise ValueError("use_gradient_checkpointing='auto' measures one GPU's memory; under FSDP or "
                                      "with a model spread over GPUs, give True, False or a number of layers")
@@ -275,6 +336,9 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
         trainer = bound.arguments["self"]
         if cut_to is not None:
             trainer.data_collator = CutToLength(trainer.data_collator, cut_to)
+        lengths = None
+        if images:
+            lengths = _image_lengths(trainer, longest)
         if info is not None and info.get("split"):
             from meepsquared import _split
 
@@ -294,7 +358,8 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
             # leaves selective recomputation out of the choice
             rope_kept = (args.use_liger_kernel and "liger_kernel_config" in given
                          and (args.liger_kernel_config or {}).get("rope") is not False)
-            shape, batch = measured_shape(trainer, kind, model.max_seq_length)
+            shape, batch = measured_shape(trainer, kind, longest if images else model.max_seq_length,
+                                          lengths)
             layout = _checkpointing.resolve_auto(
                 model, shape, compiled=getattr(model, "_meepsquared_compile_layers", False),
                 refused=ROPE_KEPT if rope_kept else None, batch=batch)

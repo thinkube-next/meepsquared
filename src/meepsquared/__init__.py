@@ -34,7 +34,7 @@ _allocator.apply()  # before anything below can start CUDA
 
 from meepsquared import _trl, _varlen, _vllm  # noqa: E402
 from meepsquared.job import MeasureAgain, Overrides, Plan, Recipe, Result, TrainingJob  # noqa: E402
-from meepsquared.models import MeepLanguageModel, MeepModel  # noqa: E402
+from meepsquared.models import MeepLanguageModel, MeepModel, MeepVisionModel  # noqa: E402
 from meepsquared.multi_gpu import fsdp_config  # noqa: E402
 from meepsquared.chooser import MeepChooser  # noqa: E402
 from meepsquared.tagger import MeepTagger  # noqa: E402

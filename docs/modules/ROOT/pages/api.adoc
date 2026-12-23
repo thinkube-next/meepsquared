@@ -211,8 +211,12 @@ The model returned has `save_pretrained_merged(directory, tokenizer=None, save_m
 | `finetune_language_layers` | `True` | `False` with no `target_modules` leaves nothing to train, and is refused.
 | `finetune_attention_modules` | `True` | `q_proj`, `k_proj`, `v_proj`, `o_proj`.
 | `finetune_mlp_modules` | `True` | `gate_proj`, `up_proj`, `down_proj`.
-| `finetune_vision_layers` | `False` | `True` is refused: vision layers are not trained.
+| `finetune_vision_layers` | `False` | `True` is refused: the vision layers stay frozen.
 |===
+
+== MeepVisionModel
+
+`MeepVisionModel.from_pretrained` takes the arguments of `MeepLanguageModel.from_pretrained` and loads the model with its vision tower. It returns the model and its processor, in place of a tokenizer. `MeepVisionModel.get_peft_model` is `MeepModel`'s. Model types other than `qwen3_5`, and FP8, NVFP4 and memory shared with vLLM, are refused. See xref:images.adoc[Images].
 
 == fsdp_config
 
