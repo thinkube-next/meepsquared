@@ -3,6 +3,8 @@
 
 """Training on images, on the CPU: a random Qwen 3.5 of two layers with its vision tower, and its real processor."""
 
+import importlib.util
+
 import pytest
 import torch
 
@@ -35,25 +37,29 @@ def processor(chat_tokenizer):
     return Qwen3VLProcessor(images, tokenizer, Qwen3VLVideoProcessor(), chat_template=TEMPLATE)
 
 
-@pytest.fixture
-def model(processor):
+def tiny_qwen(processor, **text):
     from transformers import Qwen3_5Config, Qwen3_5ForConditionalGeneration
 
     torch.manual_seed(0)
     ids = processor.tokenizer.convert_tokens_to_ids
     config = Qwen3_5Config(
         text_config=dict(vocab_size=len(processor.tokenizer), hidden_size=32, intermediate_size=64,
-                         num_hidden_layers=2, layer_types=["full_attention"] * 2, num_attention_heads=4,
-                         num_key_value_heads=2, head_dim=8, max_position_embeddings=512),
+                         num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+                         max_position_embeddings=512, **text),
         vision_config=dict(depth=2, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=32,
                            num_position_embeddings=64),
         image_token_id=ids("<|image_pad|>"), video_token_id=ids("<|video_pad|>"),
         vision_start_token_id=ids("<|vision_start|>"), vision_end_token_id=ids("<|vision_end|>"))
     model = Qwen3_5ForConditionalGeneration(config)
-    _vision.without_gradients_while_frozen(model)
+    _vision.prepare(model)
     model._meepsquared = {"padding_free": True, "liger": False, "vision": True}
     model.max_seq_length = 256
     return model
+
+
+@pytest.fixture
+def model(processor):
+    return tiny_qwen(processor, layer_types=["full_attention"] * 2)
 
 
 def picture(width, height, color, orientation=None):
@@ -114,9 +120,133 @@ def test_an_example_too_long_is_refused_and_named(model, processor, data, tmp_pa
         trainer(adapted(model), processor, data, tmp_path)
 
 
-def test_batches_with_images_are_padded_and_never_cut(model, processor, data, tmp_path):
+def test_batches_with_images_are_laid_end_to_end_and_never_cut(model, processor, data, tmp_path):
     t = trainer(adapted(model), processor, data, tmp_path)
-    assert t.args.padding_free is False and t.args.max_length is None and t.data_collator.max_length is None
+    assert isinstance(t.data_collator, _vision.EndToEnd)
+    assert t.args.padding_free is True and t.args.max_length is None and t.data_collator.collator.max_length is None
+
+
+def test_batches_with_images_are_padded_where_the_model_or_the_config_says_so(model, processor, data, tmp_path):
+    peft = adapted(model)
+    assert "attention_mask" in trainer(peft, processor, data, tmp_path, padding_free=False).data_collator([data[0]])
+    model._meepsquared.update(padding_free=False, padding_free_reason="attention is sdpa")
+    assert trainer(peft, processor, data, tmp_path).args.padding_free is False
+    with pytest.raises(ValueError, match="cannot train padding-free: attention is sdpa"):
+        trainer(peft, processor, data, tmp_path, padding_free=True)
+
+
+def test_a_collator_of_the_caller_s_own_keeps_its_batches(model, processor, data, tmp_path):
+    from trl import SFTConfig, SFTTrainer
+    from trl.trainer.sft_trainer import DataCollatorForVisionLanguageModeling
+
+    own = DataCollatorForVisionLanguageModeling(processor)
+
+    def built(**config):
+        args = SFTConfig(output_dir=str(tmp_path), use_cpu=True, bf16=False, report_to=[], **config)
+        return SFTTrainer(model=adapted(model), args=args, train_dataset=data, processing_class=processor,
+                          data_collator=own)
+
+    with pytest.raises(ValueError, match="takes no data_collator"):
+        built(padding_free=True)
+    t = built()
+    assert t.data_collator is own and t.args.padding_free is False
+
+
+def both_collators(model, processor, data, tmp_path, **config):
+    """The collator of a trainer that lays batches end to end, and TRL's own, which pads."""
+    laid = trainer(adapted(model), processor, data, tmp_path, **config).data_collator
+    return laid, laid.collator
+
+
+@pytest.mark.parametrize("indices", [[0, 1, 2, 3], [2], [2, 0], [1, 1]])
+def test_a_batch_laid_end_to_end_holds_the_tokens_and_no_padding(model, processor, data, tmp_path, indices):
+    laid, padding = both_collators(model, processor, data, tmp_path)
+    batch, padded = laid([data[i] for i in indices]), padding([data[i] for i in indices])
+    lengths = padded["attention_mask"].sum(1).tolist()
+    assert lengths == [_vision.example_lengths(data, processor)[i] for i in indices]
+    assert batch["input_ids"].tolist() == [padded["input_ids"][padded["attention_mask"].bool()].tolist()]
+    assert batch["position_ids"].tolist() == [[place for n in lengths for place in range(n)]]
+    ends = [0, *torch.tensor(lengths).cumsum(0).tolist()]
+    assert batch["cu_seq_lens_q"].tolist() == ends + ends[-1:] * (16 - len(ends))
+    assert batch["max_length_q"] == max(lengths)
+    assert batch["seq_idx"].tolist() == [[i for i, n in enumerate(lengths) for _ in range(n)]]
+    labels = padded["labels"].clone()
+    labels[:, 0] = -100
+    assert batch["labels"].tolist() == [labels[padded["attention_mask"].bool()].tolist()]
+    assert "attention_mask" not in batch and "mm_token_type_ids" not in batch
+
+
+def test_each_example_in_a_batch_gets_what_it_gets_alone(model, processor, data, tmp_path):
+    """Logits and gradients, the tower's too; and the comparison sees positions that ignore the images."""
+    laid, padding = both_collators(model, processor, data, tmp_path)
+    rows = [data[1], data[2], data[0]]
+
+    def run(batches):
+        model.zero_grad()
+        for p in model.parameters():
+            p.requires_grad_(True)
+        logits = [model(**{k: v for k, v in batch.items() if k != "labels"}).logits for batch in batches]
+        sum(x.pow(2).sum() for x in logits).backward()
+        return (torch.cat([x.detach().flatten(0, 1) for x in logits]),
+                {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None})
+
+    alone, alone_gradients = run([padding([row]) for row in rows])
+    batch = laid(rows)
+    together, gradients = run([batch])
+    assert torch.allclose(together, alone, atol=1e-5)
+    assert gradients.keys() == alone_gradients.keys() and any("visual" in name for name in gradients)
+    for name, gradient in gradients.items():
+        assert torch.allclose(gradient, alone_gradients[name], rtol=1e-3, atol=1e-4), name
+    flat = {**batch, _vision.ROPE_POSITIONS: batch["position_ids"].expand(3, 1, -1)}
+    assert not torch.allclose(run([flat])[0], alone, atol=1e-5)
+
+
+def test_a_batch_laid_end_to_end_is_padded_as_one_more_example(model, processor, data, tmp_path):
+    laid = trainer(adapted(model), processor, data, tmp_path, pad_to_multiple_of=64).data_collator
+    batch = laid([data[0], data[1]])
+    total = sum(_vision.example_lengths(data, processor)[:2])
+    length = batch["input_ids"].shape[1]
+    assert length % 64 == 0 and 0 < length - total < 64
+    assert batch["position_ids"][0, total:].tolist() == list(range(length - total))
+    assert (batch["labels"][:, total:] == -100).all() and batch["seq_idx"][0, -1] == 2
+    assert batch[_vision.ROPE_POSITIONS].shape == (3, 1, length)
+    exact = trainer(adapted(model), processor, data, tmp_path).data_collator([data[0], data[1]])
+    with torch.no_grad():
+        assert torch.allclose(model(**batch).logits[:, :total], model(**exact).logits, atol=1e-5)
+
+
+def test_a_worker_s_copy_of_the_collator_holds_no_weights(model):
+    import pickle
+
+    copy = pickle.loads(pickle.dumps(_vision.RopePositions(adapted(model))))
+    assert not any(torch.is_tensor(value) or isinstance(value, torch.nn.Module) for value in vars(copy).values())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or importlib.util.find_spec("fla") is None,
+                    reason="flash-linear-attention's kernels run on a GPU")
+def test_linear_attention_restarts_at_each_example_with_images(processor, data, tmp_path):
+    """The kernels a Qwen 3.5 trains with, in FP32: the packed attention, the convolution and the delta rule."""
+    from meepsquared import _linear_attention, _varlen
+
+    _varlen.register()
+    hybrid = tiny_qwen(processor, layer_types=["linear_attention", "full_attention"], linear_key_head_dim=8,
+                       linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=4,
+                       initializer_range=0.5)
+    hybrid.set_attn_implementation({"text_config": _varlen.NAME, "vision_config": "sdpa"})
+    hybrid.to("cuda", torch.float32)
+    _linear_attention.patch(hybrid)
+    laid, padding = both_collators(hybrid, processor, data, tmp_path)
+    rows = [data[1], data[2], data[0]]
+
+    def logits(batch):
+        with torch.no_grad():
+            return hybrid(**{k: v.cuda() if torch.is_tensor(v) else v for k, v in batch.items()}).logits[0]
+
+    alone = torch.cat([logits(padding([row])) for row in rows])
+    batch = laid(rows)
+    assert (logits(batch) - alone).abs().max() / alone.abs().max() < 0.01
+    leaking = {k: v for k, v in batch.items() if k not in _vision.BOUNDARIES}
+    assert (logits(leaking) - alone).abs().max() / alone.abs().max() > 0.1
 
 
 def test_images_need_the_vision_tower(tiny_model, processor, data, tmp_path):
@@ -320,7 +450,7 @@ def test_the_merged_model_keeps_the_tower_and_the_checkpoint_s_names(model, proc
     for name, p in peft.named_parameters():
         if "lora_B" in name:
             p.data.normal_(std=0.1)
-    batch = trainer(peft, processor, data, tmp_path / "out").data_collator([data[1]])
+    batch = trainer(peft, processor, data, tmp_path / "out", padding_free=False).data_collator([data[1]])
     peft.eval()
     with torch.no_grad():
         expected = peft(**batch).logits
@@ -365,15 +495,33 @@ def test_a_job_trains_on_images(model, processor, data, tmp_path):
     plan = job.plan()
     assert plan["data"].text == "a datasets.Dataset: 4 rows of conversations (messages) with images"
     assert "none longer than 256 tokens" in plan["data_checks"].text
-    assert plan["vision_layers"].value is False and plan["padding_free"].value is False
+    assert plan["vision_layers"].value is False and plan["padding_free"].value is True
     assert plan.seconds_per_step > 0
-    assert job.trainer().data_collator.max_length is None
+    assert job.trainer().data_collator.collator.max_length is None
     before = {name: p.detach().clone() for name, p in job.trainer().model.named_parameters()}
     result = job.train()
     changed = {name for name, p in job.trainer().model.named_parameters() if not torch.equal(p, before[name])}
     assert result.steps == 2 and changed and not any("visual" in name for name in changed)
     result.save(tmp_path / "adapter")
     assert (tmp_path / "adapter" / "adapter_config.json").exists()
+
+
+@pytest.mark.parametrize("vision_layers, padding_free", [(False, True), (True, True), (False, False)])
+def test_a_job_batches_images_by_tokens(model, processor, data, tmp_path, vision_layers, padding_free):
+    """Two updates of 64 tokens: each micro-batch holds as many examples as fit, their images counted."""
+    lengths = _vision.example_lengths(data, processor)
+    budget = max(lengths) + min(lengths)
+    job = make_job(model, processor, data.select([0, 1, 3]) if vision_layers else data, tmp_path, timed_steps=1,
+                   recipe={"effective_batch": None, "tokens_per_update": budget, "vision_layers": vision_layers},
+                   overrides={"micro_batch": 1, "padding_free": padding_free})
+    plan = job.plan()
+    assert plan["tokens_per_update"].value == budget and plan["padding_free"].value is padding_free
+    trainer = job.trainer()
+    counted = trainer.train_dataset[_vision.TOKENS]
+    if padding_free:
+        assert all(len(batch) == 1 or sum(counted[i] for i in batch) <= budget
+                   for batch in trainer._meepsquared_layout.trained)
+    assert job.train().steps == 2
 
 
 def test_a_job_counts_the_loss_on_the_answers_only(model, processor, data, tmp_path):
@@ -476,8 +624,6 @@ def test_a_row_without_an_answer_is_left_out_of_a_job_on_images(model, processor
 
 @pytest.mark.parametrize("fields, message", [
     ({"recipe": {"max_length": 20}}, "longer than 20 tokens.*raise recipe.max_length"),
-    ({"recipe": {"effective_batch": None, "tokens_per_update": 512}}, "batched by examples"),
-    ({"overrides": {"padding_free": True}}, "are padded"),
     ({"method": "fp8"}, "'lora' or 'qlora'"),
     ({"milestones": 0.5, "milestone_eval": "rows.jsonl", "milestone_scorer": "json:dumps"}, "questions of text"),
 ])
@@ -507,10 +653,18 @@ def test_the_batch_timed_holds_the_most_images_at_the_longest_length(model, proc
     largest = _checkpointing.Shape(2, max(s.length for s in shapes) + 5)
     batch = _vision.timed_batch(data, batches, shapes, largest, tokens, bound=True)
     assert batch.indices == (1, 3) and batch.tokens == largest.tokens
-    collator = trainer(adapted(model), processor, data, tmp_path).data_collator
-    inputs = batch.inputs(collator, "cpu")
+    laid, padding = both_collators(model, processor, data, tmp_path)
+    inputs = batch.inputs(padding, "cpu")
     assert inputs["input_ids"].shape == inputs["labels"].shape == (2, largest.length)
     assert (inputs["labels"][:, -5:] == -100).all() and (inputs["attention_mask"][:, -5:] == 0).all()
+    assert model(**inputs).loss.isfinite()
+    # Laid end to end, the micro-batch with the most images is padded to the tokens of the longest one
+    shapes = _checkpointing.batch_shapes(batches, lengths, True)
+    longer = _checkpointing.Shape(1, max(s.length for s in shapes) + 5, (1,))
+    batch = _vision.timed_batch(data, batches, shapes, longer, tokens, bound=True)
+    inputs = batch.inputs(laid, "cpu")
+    assert batch.indices == (1, 3) and inputs["input_ids"].shape == inputs["labels"].shape == (1, longer.length)
+    assert inputs["position_ids"][0, -5:].tolist()[-1] >= 4 and (inputs["labels"][:, -5:] == -100).all()
     assert model(**inputs).loss.isfinite()
 
 

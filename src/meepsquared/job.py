@@ -1520,11 +1520,6 @@ class TrainingJob:
                 raise ValueError("recipe.vision_layers=True: the data has no column of images ('images' or 'image'), so "
                                  "the vision layers would learn nothing")
             return
-        if self.recipe.tokens_per_update is not None:
-            raise NotImplementedError("recipe.tokens_per_update: data with images is batched by examples; give "
-                                      "recipe.effective_batch")
-        if self.overrides.padding_free:
-            raise NotImplementedError("overrides.padding_free=True: batches with images are padded")
         if self.milestone_eval is not None:
             raise NotImplementedError("milestone_eval answers questions of text, and the data has images; give "
                                       "milestones without it, or eval_data")
@@ -2366,8 +2361,6 @@ class TrainingJob:
             # from_pretrained decided whether the model can train padding-free, and why not
             padding_free_auto = model._meepsquared["padding_free"]
             refusal = model._meepsquared.get("padding_free_reason")
-            if images:
-                padding_free_auto, refusal = False, "batches with images are padded"
             if overrides.padding_free and not padding_free_auto:
                 raise ValueError(f"overrides.padding_free=True, and this model cannot train padding-free: {refusal}")
             if overrides.padding_free is not None:

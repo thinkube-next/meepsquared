@@ -7,8 +7,8 @@ tower's own blocks.
 A frozen tower runs without gradients. Transformers'
 enable_input_require_grads, which gradient checkpointing needs, also makes the
 tower's own input require gradients, so a frozen tower would keep its
-activations and run a backward pass that updates nothing;
-without_gradients_while_frozen() keeps it out of the graph.
+activations and run a backward pass that updates nothing; prepare() keeps it
+out of the graph.
 
 A tower that trains keeps its activations until the backward pass reaches it,
 which is after the language model's: both are held at the end of the forward
@@ -25,6 +25,15 @@ without decoding the image.
 
 A sequence cannot be cut inside an image, and cutting after one may drop the
 answer, so an example longer than the model's max_seq_length is refused.
+
+A padding-free batch lays the examples end to end in one row, as TRL's collator
+of text does; TRL's collator of images only pads, so EndToEnd takes the padding
+out of its batches. Each token then has two kinds of positions: its place in
+its example, which restarts at each example and gives the attention and the
+linear-attention layers their boundaries, and the three that Qwen's rotary
+embedding reads (time, height and width), which stand still or jump over an
+image. The collator computes the second from the padded batch and hands them
+over as ROPE_POSITIONS; prepare() joins the two as the model reads them.
 
 A TrainingJob counts the tokens once, as it preprocesses the data, and keeps
 them beside each row (TOKENS, IMAGE_TOKENS); the images themselves are read as
@@ -50,6 +59,10 @@ TOKENS, IMAGE_TOKENS = "_meepsquared_tokens", "_meepsquared_image_tokens"
 ATTENTION_ENDS = (".attn.qkv", ".attn.proj")
 MLP_ENDS = (".mlp.linear_fc1", ".mlp.linear_fc2")
 _BATCH = 1000
+# The rotary embedding's positions of a padding-free batch, (3, 1, tokens)
+ROPE_POSITIONS = "rope_position_ids"
+# What tells the language model's layers where the examples of a padding-free batch start
+BOUNDARIES = ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k", "seq_idx")
 
 
 def check_family(config) -> None:
@@ -91,13 +104,26 @@ def targets(model, attention: bool, mlp: bool) -> list:
             if isinstance(module, torch.nn.Linear) and name.startswith("blocks.") and name.endswith(ends)]
 
 
-def without_gradients_while_frozen(model) -> None:
-    """From now on, the images' features computed without gradients unless a parameter of the tower trains."""
+def _joined_positions(module, args, kwargs):
+    """A padding-free batch's two kinds of positions as Qwen 3.5 takes them: (4, 1, tokens), the place in the example
+    first."""
+    rope = kwargs.pop(ROPE_POSITIONS, None)
+    if rope is not None:
+        kwargs["position_ids"] = torch.cat([kwargs["position_ids"][None], rope])
+    return args, kwargs
+
+
+def prepare(model) -> None:
+    """Make a model with its vision tower train as this module's docstring says: the images' features computed without
+    gradients unless a parameter of the tower trains, and padding-free batches read with their rotary positions. The
+    tower does not see the boundaries of the language model's batch, which are not its images'."""
     holder = model.base_model
+    holder.register_forward_pre_hook(_joined_positions, with_kwargs=True)
     compute = holder.get_image_features
 
     @functools.wraps(compute)
     def computed(*args, **kwargs):
+        kwargs = {name: value for name, value in kwargs.items() if name not in BOUNDARIES}
         with torch.set_grad_enabled(torch.is_grad_enabled() and trains(model)):
             return compute(*args, **kwargs)
 
@@ -216,6 +242,80 @@ def training_template(processor) -> tuple:
                       else "TRL's training version of the chat template")
 
 
+class RopePositions:
+    """The rotary embedding's positions of a padded batch, (3, rows, length), as the model computes them. It holds the
+    model's config and class and not its weights, as a DataLoader's workers get a copy of the collator."""
+
+    def __init__(self, model):
+        base = (model.get_base_model() if hasattr(model, "get_base_model") else model).base_model
+        self.config, self.model_class = base.config, type(base)
+
+    def get_vision_position_ids(self, *args, **kwargs):
+        return self.model_class.get_vision_position_ids(self, *args, **kwargs)
+
+    def __call__(self, batch) -> torch.Tensor:
+        if "image_grid_thw" not in batch:
+            # Text alone: the three are the place in the example
+            return torch.arange(batch["input_ids"].shape[1]).expand(3, *batch["input_ids"].shape)
+        return self.model_class.get_rope_index(self, batch["input_ids"], batch["mm_token_type_ids"],
+                                               image_grid_thw=batch["image_grid_thw"],
+                                               attention_mask=batch["attention_mask"])[0]
+
+
+def _with_boundaries(batch: dict) -> dict:
+    """The padding-free batch with its examples' boundaries, read from its positions, as TRL's collator of text gives
+    them: cu_seq_lens filled up with empty examples to a multiple of 16."""
+    positions = batch["position_ids"]
+    starts = (positions[0] == 0).nonzero().flatten()
+    ends = torch.cat([starts, torch.tensor([positions.numel()])]).to(torch.int32)
+    ends = torch.cat([ends, ends[-1:].repeat(-ends.numel() % 16)])
+    longest = int(ends.diff().max())
+    index = torch.repeat_interleave(torch.arange(ends.numel() - 1, dtype=torch.int32), ends.diff())
+    return {**batch, "cu_seq_lens_q": ends, "cu_seq_lens_k": ends, "max_length_q": longest, "max_length_k": longest,
+            "seq_idx": index.view_as(positions)}
+
+
+def lengthened(batch: dict, length: int, pad_token_id: int = 0) -> dict:
+    """A batch on the CPU padded to `length` tokens a row; in a padding-free one, the padding is one more example."""
+    size = batch["input_ids"].shape
+    more = length - size[1]
+    if not more:
+        return dict(batch)
+    fill = {"input_ids": pad_token_id, "labels": -100}
+    out = {name: torch.nn.functional.pad(value, (0, more), value=fill.get(name, 0))
+           if torch.is_tensor(value) and value.shape == size else value for name, value in batch.items()}
+    if ROPE_POSITIONS not in batch:
+        return out
+    tail = torch.arange(more)
+    out["position_ids"] = torch.cat([batch["position_ids"], tail[None]], dim=1)
+    out[ROPE_POSITIONS] = torch.cat([batch[ROPE_POSITIONS], tail.expand(3, 1, -1)], dim=2)
+    return _with_boundaries(out)
+
+
+class EndToEnd:
+    """TRL's collator of examples with images, its batch laid end to end in one row without the padding."""
+
+    def __init__(self, collator, model, pad_token_id: int, pad_to_multiple_of=None):
+        self.collator, self.rope_positions = collator, RopePositions(model)
+        self.pad_token_id, self.pad_to_multiple_of = pad_token_id, pad_to_multiple_of
+
+    def __call__(self, examples) -> dict:
+        batch = dict(self.collator(examples))
+        rope = self.rope_positions(batch)
+        kept = batch.pop("attention_mask").bool()
+        batch.pop("mm_token_type_ids", None)
+        places = (kept.cumsum(1) - 1)[kept]
+        batch["input_ids"] = batch["input_ids"][kept][None]
+        # An example's first token follows none of its own: it is not learned from the example before
+        batch["labels"] = batch["labels"][kept].masked_fill(places == 0, -100)[None]
+        batch["position_ids"], batch[ROPE_POSITIONS] = places[None], rope[:, kept][:, None]
+        total = batch["input_ids"].shape[1]
+        multiple = self.pad_to_multiple_of
+        if multiple and total % multiple:
+            return lengthened(batch, total + multiple - total % multiple, self.pad_token_id)
+        return _with_boundaries(batch)
+
+
 @dataclasses.dataclass(frozen=True)
 class Batch:
     """One of a job's micro-batches of examples with images, for the timed steps: collated as the training collates
@@ -233,14 +333,8 @@ class Batch:
         return self.shape.text()
 
     def inputs(self, collator, device) -> dict:
-        batch = dict(collator([self.dataset[index] for index in self.indices]))
-        size = batch["input_ids"].shape
-        more = self.shape.length - size[1]
-        for name, value in batch.items():
-            if more and value.shape == size:
-                value = torch.nn.functional.pad(value, (0, more), value=-100 if name == "labels" else 0)
-            batch[name] = value.to(device)
-        return batch
+        batch = lengthened(collator([self.dataset[index] for index in self.indices]), self.shape.length)
+        return {name: value.to(device) if torch.is_tensor(value) else value for name, value in batch.items()}
 
 
 def timed_batch(dataset, batches: list, shapes: list, shape, image_tokens, bound: bool = False) -> Batch:
