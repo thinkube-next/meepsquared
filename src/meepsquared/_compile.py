@@ -114,6 +114,17 @@ def _allow_every_kind(layer_count: int) -> None:
         dynamo_config.accumulated_recompile_limit = 4 * wanted
 
 
+def _same_code_when_recomputed() -> None:
+    """Dynamo takes the first compiled version, in the order they were compiled, whose guards an input passes.
+
+    By default it moves each version it uses to the front. Two versions can fit
+    one input, so a layer recomputed in the backward pass could run another
+    version than its forward pass did; it saves other tensors, and PyTorch's
+    checkpoint refuses them.
+    """
+    torch._C._dynamo.eval_frame._set_lru_cache(False)
+
+
 def _compile_inside_checkpoint(cls, backend: str) -> None:
     """The forward of a layer class compiled, within the function that recomputes it in the backward pass.
 
@@ -146,6 +157,7 @@ def apply(model, backend: str = "inductor") -> int:
     _quantized_outside()
     all_layers = _checkpointing.layers(base)
     _allow_every_kind(len(all_layers))
+    _same_code_when_recomputed()
     for cls in {type(layer) for layer in all_layers}:
         if _ORIGINAL not in cls.__dict__:
             setattr(cls, _ORIGINAL, cls.forward)
