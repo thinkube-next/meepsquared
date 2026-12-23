@@ -15,6 +15,9 @@ in-layer patches are left off (see meepsquared._trl), as Inductor fuses what the
 fuse.
 """
 
+import functools
+import inspect
+
 import torch
 
 from meepsquared import _checkpointing
@@ -114,6 +117,60 @@ def _allow_every_kind(layer_count: int) -> None:
         dynamo_config.accumulated_recompile_limit = 4 * wanted
 
 
+def _same_code_when_recomputed() -> None:
+    """Dynamo takes the first compiled version, in the order they were compiled, whose guards an input passes.
+
+    By default it moves each version it uses to the front. Two versions can fit
+    one input, so a layer recomputed in the backward pass could run another
+    version than its forward pass did; it saves other tensors, and PyTorch's
+    checkpoint refuses them.
+    """
+    torch._C._dynamo.eval_frame._set_lru_cache(False)
+
+
+def _given_what_it_reads(forward):
+    """A layer's forward given only the shared keys and values that this layer reads.
+
+    Gemma 4's small models hand one dictionary from layer to layer: some
+    layers write their keys and values in it, and the last ones read them. It
+    is empty when a first layer runs forward and full when the backward pass
+    recomputes it, which Dynamo would compile as two different inputs.
+    """
+    @functools.wraps(forward)
+    def given(self, *args, shared_kv_states=None, **kwargs):
+        if shared_kv_states is None:
+            return forward(self, *args, **kwargs)
+        kind, reads = self.self_attn.layer_type, self.self_attn.is_kv_shared_layer
+        own = type(shared_kv_states)({kind: shared_kv_states[kind]} if reads else {})
+        out = forward(self, *args, shared_kv_states=own, **kwargs)
+        if not reads:
+            shared_kv_states.update(own)
+        return out
+
+    return given
+
+
+def _compile_inside_checkpoint(cls, backend: str) -> None:
+    """The forward of a layer class compiled, within the function that recomputes it in the backward pass.
+
+    Transformers' GradientCheckpointingLayer wraps the forward of each class
+    that inherits from it, and its wrapper checkpoints only when it is the
+    class's own forward: compiled over it, the layers would never be
+    recomputed. The forward it wraps is compiled, and wrapped again.
+    """
+    from transformers.modeling_layers import GradientCheckpointingLayer
+
+    if not issubclass(cls, GradientCheckpointingLayer):
+        cls.forward = torch.compile(cls.forward, dynamic=True, backend=backend)
+        return
+    forward = cls.forward.__wrapped__
+    compiled_forward = torch.compile(forward, dynamic=True, backend=backend)
+    if "shared_kv_states" in inspect.signature(forward).parameters:
+        compiled_forward = _given_what_it_reads(compiled_forward)
+    cls.forward = compiled_forward
+    cls.__init_subclass__()
+
+
 def apply(model, backend: str = "inductor") -> int:
     """Compile the forward of the decoder layers' class; returns the layer count. Applying again changes nothing.
 
@@ -129,10 +186,11 @@ def apply(model, backend: str = "inductor") -> int:
     _quantized_outside()
     all_layers = _checkpointing.layers(base)
     _allow_every_kind(len(all_layers))
+    _same_code_when_recomputed()
     for cls in {type(layer) for layer in all_layers}:
         if _ORIGINAL not in cls.__dict__:
             setattr(cls, _ORIGINAL, cls.forward)
-            cls.forward = torch.compile(cls.forward, dynamic=True, backend=backend)
+            _compile_inside_checkpoint(cls, backend)
     return len(all_layers)
 
 

@@ -29,6 +29,23 @@ def tiny_model():
     return model
 
 
+@pytest.fixture
+def tiny_gemma4():
+    """A random Gemma 4 of four layers on the CPU, whose last two reuse the keys and values of the first two, as in its
+    small models; marked as meepsquared's from_pretrained marks it."""
+    from transformers import Gemma4ForCausalLM, Gemma4TextConfig
+
+    torch.manual_seed(0)
+    config = Gemma4TextConfig(vocab_size=len(WORDS), vocab_size_per_layer_input=len(WORDS), hidden_size=32,
+                              intermediate_size=64, num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2,
+                              head_dim=8, global_head_dim=16, hidden_size_per_layer_input=8, num_kv_shared_layers=2,
+                              layer_types=["sliding_attention", "full_attention"] * 2, sliding_window=4,
+                              max_position_embeddings=64)
+    model = Gemma4ForCausalLM(config)
+    model._meepsquared = {"padding_free": True, "liger": False}
+    return model
+
+
 # A ChatML chat template, and the same with TRL's {% generation %} markers around each answer
 CHATML = ("{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}"
           "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}")

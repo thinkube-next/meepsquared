@@ -26,6 +26,42 @@ def test_the_layer_class_is_compiled_once(tiny_model):
     assert layer_cls.forward is original
 
 
+@pytest.mark.parametrize("name, checkpointed", [("tiny_model", 1), ("tiny_gemma4", 4)])
+def test_compiled_layers_are_recomputed_as_laid_out(request, name, checkpointed):
+    """The checkpointed layers alone go through the checkpoint function, and the gradients are those of the layers as
+    they are. The backend chooses what a compiled layer saves for its backward pass, as Inductor does."""
+    model = MeepLanguageModel.get_peft_model(request.getfixturevalue(name), r=4, compile_layers=True,
+                                             use_gradient_checkpointing=checkpointed)
+    model.train()
+    # Lengths that come back after others were compiled
+    lengths = (4, 7, 12, 4, 7)
+
+    def gradients():
+        model.zero_grad()
+        for length in lengths:
+            ids = torch.arange(3, 3 + length)[None] % 10
+            model(input_ids=ids, labels=ids).loss.backward()
+        return {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+
+    expected = gradients()
+    recomputed = []
+    for index, layer in enumerate(_checkpointing.layers(model)):
+        def counting(function, *args, index=index, checkpoint=layer._gradient_checkpointing_func):
+            recomputed.append(index)
+            return checkpoint(function, *args)
+
+        layer._gradient_checkpointing_func = counting
+    try:
+        _compile.apply(model, backend="aot_eager_decomp_partition")
+        found = gradients()
+    finally:
+        _compile.uncompiled(model)
+    assert recomputed == [*range(checkpointed)] * len(lengths)
+    assert found.keys() == expected.keys()
+    for name in expected:
+        torch.testing.assert_close(found[name], expected[name], rtol=1e-4, atol=1e-5)
+
+
 def test_bitsandbytes_layers_stay_outside_the_compiled_region(tiny_model):
     bnb = pytest.importorskip("bitsandbytes")
     model = MeepLanguageModel.get_peft_model(tiny_model, r=4, use_gradient_checkpointing=False, compile_layers=True)
