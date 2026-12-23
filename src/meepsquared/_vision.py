@@ -351,10 +351,11 @@ def _with_boundaries(batch: dict) -> dict:
     them: cu_seq_lens filled up with empty examples to a multiple of 16."""
     positions = batch["position_ids"]
     starts = (positions[0] == 0).nonzero().flatten()
-    ends = torch.cat([starts, torch.tensor([positions.numel()])]).to(torch.int32)
+    ends = torch.cat([starts, starts.new_tensor([positions.numel()])]).to(torch.int32)
     ends = torch.cat([ends, ends[-1:].repeat(-ends.numel() % 16)])
     longest = int(ends.diff().max())
-    index = torch.repeat_interleave(torch.arange(ends.numel() - 1, dtype=torch.int32), ends.diff())
+    examples = torch.arange(ends.numel() - 1, dtype=torch.int32, device=ends.device)
+    index = torch.repeat_interleave(examples, ends.diff())
     return {**batch, "cu_seq_lens_q": ends, "cu_seq_lens_k": ends, "max_length_q": longest, "max_length_k": longest,
             "seq_idx": index.view_as(positions)}
 

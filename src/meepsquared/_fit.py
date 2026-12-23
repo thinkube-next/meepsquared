@@ -10,18 +10,18 @@ which LoRA's methods hold in 16 bits, FP8 or 4 bits, and the rest, held in 16 bi
 - the weights: WEIGHT_BYTES a parameter of the linear layers, 2 bytes a parameter of the rest;
 - LoRA's parameters on the targets, each with its gradient and the optimizer's state (TRAINABLE_BYTES and
   meepsquared._checkpointing.optimizer_state_bytes);
-- the activations of one row of max_length tokens with every layer checkpointed: each layer's input kept, and one
-  layer's whole forward held while it is recomputed (layer_activation_bytes); the logits too where Liger's fused
-  loss is off;
+- the activations of one row of max_length tokens (DPO: two, one for each answer of a pair) with every layer
+  checkpointed: each layer's input kept, and one layer's whole forward held while it is recomputed
+  (layer_activation_bytes); the logits too where the loss builds them (SFT and GRPO without Liger);
 - the margin of meepsquared._checkpointing.margin.
 
 The free memory is the GPU's, or on a GPU that shares the system's memory the system's available memory less
 meepsquared._unified_memory.HEADROOM, as the allocator's cap will be.
 
 Auto mode (no method given) trains with LoRA where it fits, else with QLoRA. FP8 changes the loss and is the
-person's to ask for. Where the person gave no max_length, an SFT training that does not fit at MAX_LENGTH is cut to
-the longest multiple of LENGTH_STEP that fits, down to MIN_LENGTH. When nothing fits, the Fit says so with what it
-needs, and the training runs only if the person chose to swap (Overrides(swap=True)).
+person's to ask for. Where the person gave no max_length, an SFT or DPO training that does not fit at MAX_LENGTH is
+cut to the longest multiple of LENGTH_STEP that fits, down to MIN_LENGTH. When nothing fits, the Fit says so with
+what it needs, and the training runs only if the person chose to swap (Overrides(swap=True)).
 """
 
 import dataclasses
@@ -149,13 +149,14 @@ def layer_activation_bytes(s: Shape, tokens: int) -> int:
 
 
 def need(s: Shape, method: str, max_length: int, rank: int, optimizer_state: int, margin: int,
-         liger: bool = True) -> Need:
-    """What a training of one row of `max_length` tokens needs with every layer checkpointed."""
+         liger: bool = True, rows: int = 1) -> Need:
+    """What a training of `rows` rows of `max_length` tokens needs with every layer checkpointed."""
     weights = int(s.linear * WEIGHT_BYTES[method] + s.other * OTHER_BYTES)
     trainable = s.lora_per_rank * rank * (TRAINABLE_BYTES + optimizer_state)
-    activations = s.layers * max_length * s.hidden * ACTIVATION_BYTES + layer_activation_bytes(s, max_length)
+    tokens = rows * max_length
+    activations = s.layers * tokens * s.hidden * ACTIVATION_BYTES + layer_activation_bytes(s, tokens)
     if not liger:
-        activations += max_length * s.vocab * 4
+        activations += tokens * s.vocab * 4
     return Need(weights, trainable, activations, margin)
 
 
@@ -167,7 +168,7 @@ def lengths(start: int) -> list:
 
 def choose(s: Shape, free: int, margin: int, method: Optional[str], max_length: Optional[int], default_length: int,
            rank: int, optimizer_state: int, liger: bool = True, may_cut: bool = True,
-           methods: tuple = AUTO_METHODS) -> Fit:
+           methods: tuple = AUTO_METHODS, rows: int = 1) -> Fit:
     """The method and the sequence length to load: the person's where given, else the first of `methods` that fits,
     then the longest length that fits where `may_cut` and no max_length was given. When nothing fits, the Fit
     says so, with the method and length asked for, or auto mode's last."""
@@ -175,7 +176,7 @@ def choose(s: Shape, free: int, margin: int, method: Optional[str], max_length: 
     tried = [method] if method is not None else list(methods)
 
     def estimate(m: str, n: int) -> Need:
-        return need(s, m, n, rank, optimizer_state, margin, liger)
+        return need(s, m, n, rank, optimizer_state, margin, liger, rows)
 
     def fits(n: Need) -> bool:
         return n.total <= free

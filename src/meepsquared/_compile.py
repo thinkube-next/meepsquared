@@ -107,10 +107,10 @@ def recompile_limit_for(layer_count: int) -> int:
     return 2 * layer_count
 
 
-def _allow_every_kind(layer_count: int) -> None:
+def _allow_every_kind(layer_count: int, passes: int) -> None:
     import torch._dynamo.config as dynamo_config
 
-    wanted = recompile_limit_for(layer_count)
+    wanted = recompile_limit_for(layer_count) * passes
     if dynamo_config.recompile_limit < wanted:
         dynamo_config.recompile_limit = wanted
     if dynamo_config.accumulated_recompile_limit < 4 * wanted:
@@ -171,21 +171,23 @@ def _compile_inside_checkpoint(cls, backend: str) -> None:
     cls.__init_subclass__()
 
 
-def apply(model, backend: str = "inductor") -> int:
+def apply(model, backend: str = "inductor", passes: int = 1) -> int:
     """Compile the forward of the decoder layers' class; returns the layer count. Applying again changes nothing.
 
     One compiled function per layer class, not per layer: the layers share
     their code and differ in their weights, which Dynamo takes as inputs, so
     a new sequence length compiles once for all of them, not once per layer.
     Dynamo's recompile limit is raised so that every kind of layer within a
-    class keeps its compiled code (see recompile_limit_for).
+    class keeps its compiled code (see recompile_limit_for), in each of the
+    `passes` a step makes: DPO runs the layers with the adapter and gradients,
+    and without them.
     """
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
     setattr(base, _BACKEND, backend)
     _attention_outside(base)
     _quantized_outside()
     all_layers = _checkpointing.layers(base)
-    _allow_every_kind(len(all_layers))
+    _allow_every_kind(len(all_layers), passes)
     _same_code_when_recomputed()
     for cls in {type(layer) for layer in all_layers}:
         if _ORIGINAL not in cls.__dict__:
