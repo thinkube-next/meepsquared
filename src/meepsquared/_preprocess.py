@@ -364,20 +364,29 @@ class Building:
 
         from meepsquared import _vision
 
+        pairs = "chosen" in dataset.column_names
         lengths, image_tokens = _vision.example_tokens(dataset, self.tokenizer, self.template)
-        _vision.check_lengths(lengths, self.max_length, where_, "recipe.max_length")
-        none = []
-        if any(self.answer_args.values()):
+        _vision.check_lengths(lengths, self.max_length, where_, "recipe.max_length", pairs)
+        none, same = [], []
+        if pairs or any(self.answer_args.values()):
             texts = dataset.remove_columns(self.images)
             none = [index for index, row in enumerate(texts) if not _vision.answers(row)]
-        if len(none) == len(dataset):
-            raise ValueError(f"{where_}: no example has a token the loss counts")
+            if pairs:
+                same = [index for index, row in enumerate(texts) if row["chosen"] == row["rejected"]]
+        left_out = {*none, *same}
+        if len(left_out) == len(dataset):
+            raise ValueError(f"{where_}: no " + ("pair has two different answers" if pairs else
+                                                 "example has a token the loss counts"))
         nothing = {"count": 0, "rows": [], "ids": None}
         facts = {"rows": len(dataset), "longer": nothing, "answers_cut": nothing, "no_answer": named(dataset, none)}
-        dataset = dataset.add_column(_vision.TOKENS, lengths, feature=Value("int64"))
+        kept_lengths, feature = lengths, Value("int64")
+        if pairs:
+            facts["same_answers"] = named(dataset, same)
+            kept_lengths, feature = [list(two) for two in zip(lengths[::2], lengths[1::2])], List(Value("int64"))
+        dataset = dataset.add_column(_vision.TOKENS, kept_lengths, feature=feature)
         dataset = dataset.add_column(_vision.IMAGE_TOKENS, image_tokens, feature=List(Value("int64")))
-        if none:
-            dataset = dataset.select(sorted(set(range(len(dataset))) - set(none)))
+        if left_out:
+            dataset = dataset.select(sorted(set(range(len(dataset))) - left_out))
         return dataset, facts
 
     def hashes(self, dataset, where_: str):
@@ -601,7 +610,10 @@ def _build(job, build: Building, dataset, eval_dataset, source: str, eval_source
                    f"{facts['answers_cut']['count']:,} of them with answer tokens cut")
     text = (f"{facts['rows']:,} rows render; {fitting}; {facts['no_answer']['count']:,} without answer tokens, "
             "left out")
-    if preference:
+    if preference and build.images is not None:
+        text = (f"{facts['rows']:,} pairs render; {fitting}; {facts['no_answer']['count']:,} without two answers and "
+                f"{facts['same_answers']['count']:,} with two answers alike, left out")
+    elif preference:
         text = _preference.checks_text(facts, build.max_length)
     eval_left_out = sum(eval_facts[name]["count"] for name in ("no_answer", "same_answers")
                         if name in eval_facts) if eval_facts is not None else 0
@@ -621,8 +633,9 @@ def _build(job, build: Building, dataset, eval_dataset, source: str, eval_source
               + ("; a pair without two different answers trains nothing" if job.task in _preference.PAIRED
                  else "; a row of no answer token trains nothing") + "".join(f"; {part}" for part in named_parts))
     if build.images is not None:
-        reason = ("an example with images is not cut, and one longer than recipe.max_length is refused; a row of no "
-                  "answer trains nothing" + "".join(f"; {part}" for part in named_parts))
+        reason = ("an example with images is not cut, and one longer than recipe.max_length is refused; "
+                  + ("a pair without two different answers trains nothing" if preference
+                     else "a row of no answer trains nothing") + "".join(f"; {part}" for part in named_parts))
         _save(train, build.folder / TRAIN_FOLDER, columns)
         if eval_prepared is not None:
             _save(eval_prepared, build.folder / EVAL_FOLDER, columns)

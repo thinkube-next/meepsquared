@@ -274,6 +274,13 @@ def test_data_formats():
         job_module.data_format(["images", "text"], "sft")
     with pytest.raises(NotImplementedError, match="GRPO trains on text"):
         job_module.data_format(["images", "prompt"], "grpo")
+    assert job_module.data_format(["images", "rejected", "chosen", "prompt"], "dpo")[1] == ["prompt", "chosen",
+                                                                                            "rejected", "images"]
+    with pytest.raises(ValueError, match="with images, DPO takes 'prompt'"):
+        job_module.data_format(["images", "chosen", "rejected"], "dpo")
+    for task in ("kto", "orpo"):
+        with pytest.raises(NotImplementedError, match="trains on text"):
+            job_module.data_format(["images", "prompt", "chosen", "rejected"], task)
 
 
 def test_plan_decides_without_training(tiny_model, tokenizer, tmp_path, monkeypatch):
