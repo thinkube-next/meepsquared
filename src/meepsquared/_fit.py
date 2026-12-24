@@ -10,7 +10,7 @@ which LoRA's methods hold in 16 bits, FP8 or 4 bits, and the rest, held in 16 bi
 - the weights: WEIGHT_BYTES a parameter of the linear layers, 2 bytes a parameter of the rest;
 - LoRA's parameters on the targets, each with its gradient and the optimizer's state (TRAINABLE_BYTES and
   meepsquared._checkpointing.optimizer_state_bytes);
-- the activations of one row of max_length tokens (DPO: two, one for each answer of a pair) with every layer
+- the activations of one row of max_length tokens (DPO, KTO and ORPO: two) with every layer
   checkpointed: each layer's input kept, and one layer's whole forward held while it is recomputed
   (layer_activation_bytes); the logits too where the loss builds them (SFT and GRPO without Liger);
 - the margin of meepsquared._checkpointing.margin.
@@ -19,7 +19,7 @@ The free memory is the GPU's, or on a GPU that shares the system's memory the sy
 meepsquared._unified_memory.HEADROOM, as the allocator's cap will be.
 
 Auto mode (no method given) trains with LoRA where it fits, else with QLoRA. FP8 changes the loss and is the
-person's to ask for. Where the person gave no max_length, an SFT or DPO training that does not fit at MAX_LENGTH is
+person's to ask for. Where the person gave no max_length, a training that does not fit at MAX_LENGTH is
 cut to the longest multiple of LENGTH_STEP that fits, down to MIN_LENGTH. When nothing fits, the Fit says so with
 what it needs, and the training runs only if the person chose to swap (Overrides(swap=True)).
 """

@@ -10,7 +10,7 @@
     result = job.train()  # prints the plan, then trains with TRL
     result.save("out")    # the adapter; merged=True for a 16-bit model
 
-A job names the model, the data, the task ("sft", "dpo" or "grpo") and the method
+A job names the model, the data, the task ("sft", "dpo", "kto", "orpo" or "grpo") and the method
 ("lora", "qlora", "fp8" or "nvfp4"). Everything else is decided when the job is
 planned: the model is loaded with MeepLanguageModel.from_pretrained, LoRA is
 added with get_peft_model, the memory is measured on the real batch shape, and
@@ -36,10 +36,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-TASKS = ("sft", "dpo", "grpo", "tagging", "choice")
+TASKS = ("sft", "dpo", "kto", "orpo", "grpo", "tagging", "choice")
 # The tasks whose data is tokenized ahead (meepsquared._preprocess) and whose micro-batches are laid out from it
 # (meepsquared._batches)
-LAID_OUT = ("sft", "dpo")
+LAID_OUT = ("sft", "dpo", "kto", "orpo")
+# The tasks that learn from preferences (see meepsquared._preference)
+PREFERENCE = ("dpo", "kto", "orpo")
 METHODS = ("lora", "qlora", "fp8", "nvfp4", "bottleneck")
 METHOD_NAMES = {"lora": "LoRA", "qlora": "QLoRA", "fp8": "LoRA on FP8 weights", "nvfp4": "LoRA on NVFP4 weights",
                 "bottleneck": "bottleneck adapters"}
@@ -102,6 +104,20 @@ GRPO_RECIPE = ("generations", "max_completion_length", "temperature", "top_p", "
 # DPO's learning rate: a pair's loss needs far smaller steps than learning to write its answers
 DPO_LEARNING_RATE = 5e-6
 DPO_LR_SOURCE = "the QLoRA DPO recipe of Hugging Face's alignment-handbook (zephyr-7b-dpo-qlora)"
+KTO_LEARNING_RATE = 5e-6
+KTO_LR_SOURCE = "the KTO paper's (section 4.2), which found it best for full fine-tuning and for LoRA"
+ORPO_LEARNING_RATE = 8e-6
+ORPO_LR_SOURCE = "the ORPO paper's (appendix C)"
+PREFERENCE_RATES = {"dpo": (DPO_LEARNING_RATE, DPO_LR_SOURCE), "kto": (KTO_LEARNING_RATE, KTO_LR_SOURCE),
+                    "orpo": (ORPO_LEARNING_RATE, ORPO_LR_SOURCE)}
+# KTO's batch. Each forward pass estimates the loss's reference point from its own examples, each prompt with
+# another's answer: it takes two at least
+KTO_EFFECTIVE_BATCH = 16
+KTO_BATCH_SOURCE = "TRL's KTO guide: 16 to 128 (the KTO paper: 8 to 128)"
+KTO_MICRO_BATCH_MIN, KTO_MICRO_BATCH_ADVISED = 2, 4
+BETA_MEANING = {"dpo": "higher holds the model closer to the one it started from",
+                "kto": "higher holds the model closer to the one it started from",
+                "orpo": "higher weighs preferring the chosen answer more against learning to write it"}
 # meepsquared's vLLM support (meepsquared._vllm) needs this TRL
 VLLM_TRL = (1, 16)
 # The plan's time per step: optimizer steps timed on the largest micro-batch and on the median one, after one to
@@ -185,6 +201,8 @@ CONVERSATIONS = "conversations (messages)"
 PAIRS = "prompt and completion pairs"
 PLAIN_TEXT = "plain text"
 PREFERENCES = "preference pairs (chosen, rejected)"
+MARKED = "answers marked desirable or not (completion, label)"
+SPLIT_PREFERENCES = "answers of preference pairs (chosen: desirable, rejected: not)"
 
 
 def data_format(columns, task: str) -> tuple[str, list]:
@@ -207,13 +225,18 @@ def data_format(columns, task: str) -> tuple[str, list]:
         if "prompt" in columns:
             return PROMPTS, columns
         raise ValueError(f"data has the columns {columns}; GRPO takes a 'prompt' column")
-    if task == "dpo":
+    if task in PREFERENCE:
         if images:
-            raise NotImplementedError(f"data has a column of images ({image!r}); DPO trains on text")
+            raise NotImplementedError(f"data has a column of images ({image!r}); {task.upper()} trains on text")
+        if task == "kto" and {"prompt", "completion", "label"} <= set(columns):
+            return MARKED, ["prompt", "completion", "label"]
         if "chosen" in columns and "rejected" in columns:
-            return PREFERENCES, [name for name in ("prompt", "chosen", "rejected") if name in columns]
-        raise ValueError(f"data has the columns {columns}; DPO takes 'chosen' and 'rejected' answers, with their "
-                         "'prompt' or starting with it")
+            return (SPLIT_PREFERENCES if task == "kto" else PREFERENCES,
+                    [name for name in ("prompt", "chosen", "rejected") if name in columns])
+        raise ValueError(f"data has the columns {columns}; {task.upper()} takes "
+                         + ("a 'prompt', its 'completion' and a 'label', true for a desirable answer, or "
+                            if task == "kto" else "")
+                         + "'chosen' and 'rejected' answers, with their 'prompt' or starting with it")
     if "messages" in columns:
         return CONVERSATIONS, ["messages"] + images
     if "prompt" in columns and "completion" in columns:
@@ -265,13 +288,13 @@ class Recipe:
     rank: LoRA's rank (16). alpha: LoRA's alpha (= rank, a scaling of 1).
     dropout: LoRA's dropout (0, get_peft_model's default). targets: the
     modules LoRA adapts (the attention and MLP projections).
-    learning_rate: 1e-4 up to 13B parameters, 5e-5 from 30B, and 5e-6 for DPO; with a token
+    learning_rate: 1e-4 up to 13B parameters, 5e-5 from 30B, 5e-6 for DPO and KTO and 8e-6 for ORPO; with a token
     budget these hold at 8 x 1024 tokens per update, and another budget
     scales them with the square root of the ratio.
     schedule: "constant" (after a warm-up) or "cosine" (decay to a tenth over
     the planned steps). warmup_steps: 100, or 5% of the planned steps when
     fewer. effective_batch: examples per update (8 up to 13B parameters and
-    16 above; DPO's counted in pairs, GRPO's in completions). tokens_per_update: SFT
+    16 above, 16 for KTO; DPO's and ORPO's counted in pairs, GRPO's in completions). tokens_per_update: SFT
     only, off unless set: the batch as a token budget instead, each update
     taking as many conversations as fit it; "auto" for the largest budget
     that fits one forward pass, up to 32 x 1024 tokens, or a number of
@@ -285,10 +308,14 @@ class Recipe:
     prompt and completion pairs; plain text has no answers).
     vision_layers: SFT on data with images only, LoRA on the attention and MLP
     of the vision layers too (off: they stay frozen; see meepsquared._vision).
-    max_cut_share: SFT and DPO, the largest share of examples whose answer
+    max_cut_share: SFT, DPO, KTO and ORPO, the largest share of examples whose answer
     tokens max_length may cut; more is refused (unset: reported only).
-    beta: DPO only, how much the model is held to the one it started from
-    (TRL's default, 0.1); higher holds it closer.
+    beta (TRL's default, 0.1): for DPO and KTO, how much the model is held to the
+    one it started from, higher holding it closer; for ORPO, the weight of
+    preferring the chosen answer beside learning to write it.
+    desirable_weight, undesirable_weight: KTO only, the weights of the loss of
+    the two kinds of answers (1, and more for the rarer kind where the data
+    holds unequal numbers of them).
     source_weights: SFT only, a weight for the loss of the rows of each
     origin kind of the data's _origin column, such as {"synthetic": 0.5}; a
     kind not given weighs 1 (see meepsquared._data_checks).
@@ -347,6 +374,8 @@ class Recipe:
     vision_layers: Optional[bool] = None
     max_cut_share: Optional[float] = None
     beta: Optional[float] = None
+    desirable_weight: Optional[float] = None
+    undesirable_weight: Optional[float] = None
     source_weights: Optional[dict] = None
     labels: Optional[list] = None
     words: Optional[str] = None
@@ -408,7 +437,8 @@ class Recipe:
         if self.tokens_per_update is not None and self.effective_batch is not None:
             raise ValueError(f"tokens_per_update={self.tokens_per_update} and effective_batch={self.effective_batch} "
                              "both state the batch per update; give one: tokens, or examples")
-        for name in ("learning_rate", "max_grad_norm", "temperature", "beta"):
+        for name in ("learning_rate", "max_grad_norm", "temperature", "beta", "desirable_weight",
+                     "undesirable_weight"):
             _check_positive(name, getattr(self, name), (int, float))
         for name in ("experts", "answers_only", "vision_layers"):
             value = getattr(self, name)
@@ -493,7 +523,7 @@ class Overrides:
     inside the training process, holding the routed expert stacks once for
     the trainer and for vLLM (see meepsquared._shared_vllm); None, the
     default, with Transformers' generate. qwen3_5_moe models, LoRA or FP8.
-    swap: the person's choice to train an SFT, DPO or GRPO job that does not fit
+    swap: the person's choice to train a job that does not fit
     the memory it has, swapping, which may be many times slower (see
     meepsquared._fit); refused on a GPU that shares the system's memory,
     whose allocations are pinned.
@@ -797,11 +827,13 @@ class TrainingJob:
         and the method must match how it was loaded).
     data: a Hugging Face dataset id, a local .jsonl, .json or .parquet file,
         or a datasets.Dataset, holding conversations ("messages"), prompt and
-        completion pairs, or plain text ("text"); for DPO, pairs of answers
-        ("chosen", "rejected") with their "prompt" or starting with it; for
-        GRPO, prompts.
-    task: "sft", "dpo" or "grpo". method: "lora", "qlora" (4-bit weights), "fp8" or "nvfp4" (Blackwell's FP4).
-        None (in YAML also "auto") is auto mode's: for SFT, DPO and GRPO, LoRA where
+        completion pairs, or plain text ("text"); for DPO and ORPO, pairs of
+        answers ("chosen", "rejected") with their "prompt" or starting with
+        it; for KTO, such pairs, or a "prompt", its "completion" and a
+        "label", true for a desirable answer; for GRPO, prompts.
+    task: "sft", "dpo", "kto", "orpo" or "grpo". method: "lora", "qlora"
+        (4-bit weights), "fp8" or "nvfp4" (Blackwell's FP4).
+        None (in YAML also "auto") is auto mode's: for these tasks, LoRA where
         it fits the memory, else QLoRA (see meepsquared._fit); "lora" for the
         other tasks.
     steps or epochs: how long; one epoch when neither is given.
@@ -813,7 +845,7 @@ class TrainingJob:
     report_to: where the trainer reports its metrics, as Transformers'
         report_to takes it ("mlflow", or a list); Transformers' default
         ("none") when not given.
-    eval_data: SFT's and DPO's evaluation data, in the forms data takes, or a
+    eval_data: the evaluation data (not GRPO's), in the forms data takes, or a
         datasets.DatasetDict; eval_split: its split, EVAL_SPLIT by default
         for a dataset id, required for a DatasetDict, refused for a file or a
         datasets.Dataset. eval_share instead: the share of the training data
@@ -838,7 +870,7 @@ class TrainingJob:
         last step), so that they come often at the start of a training and
         seldom later; without it, at equal distances. See
         meepsquared._milestones.
-    preprocessed: SFT, DPO and choice: the folder of the data preprocessed by
+    preprocessed: not for GRPO: the folder of the data preprocessed by
         job.preprocess(cache_dir) (meepsquared._preprocess), read memory-mapped
         after the check that it was made from this job's inputs. Without it,
         the plan preprocesses the data first, into <output>/preprocessed; a
@@ -963,9 +995,9 @@ class TrainingJob:
         if self.task == "grpo" and (self.eval_data is not None or self.eval_share is not None):
             raise ValueError("eval_data and eval_share are SFT settings and tagging settings: GRPO's reward is its "
                              "measure")
-        if self.task not in ("sft", "dpo", "choice") and self.preprocessed is not None:
-            raise ValueError("preprocessed is an SFT setting, and a choice setting: GRPO's prompts are not tokenized "
-                             "ahead")
+        if self.task not in (*LAID_OUT, "choice") and self.preprocessed is not None:
+            raise ValueError("preprocessed is an SFT setting, a preference setting, and a choice setting: GRPO's "
+                             "prompts are not tokenized ahead")
         if self.task == "grpo" and self.timed_steps:
             raise ValueError("timed_steps: the plan times SFT's steps; GRPO's steps generate their completions")
         if self.task == "grpo" and not self.rewards:
@@ -975,11 +1007,14 @@ class TrainingJob:
         if self.rewards is not None and not isinstance(self.rewards, (list, tuple)):
             raise ValueError("rewards must be a list of reward functions")
         if self.task not in LAID_OUT and self.overrides.padding_free is not None:
-            raise ValueError("overrides.padding_free is an SFT setting and a DPO setting; GRPO's batches are TRL's")
-        if self.task == "dpo":
-            self._check_dpo()
+            raise ValueError("overrides.padding_free is a setting of SFT, DPO, KTO and ORPO; GRPO's batches are TRL's")
+        if self.task in PREFERENCE:
+            self._check_preference()
         elif self.recipe.beta is not None:
-            raise ValueError("recipe.beta is a DPO setting")
+            raise ValueError("recipe.beta is a setting of DPO, KTO and ORPO")
+        for name in ("desirable_weight", "undesirable_weight"):
+            if self.task != "kto" and getattr(self.recipe, name) is not None:
+                raise ValueError(f"recipe.{name} is a KTO setting")
         if self.task != "grpo":
             for name in GRPO_RECIPE:
                 if getattr(self.recipe, name) is not None:
@@ -987,11 +1022,11 @@ class TrainingJob:
             if self.overrides.vllm is not None:
                 raise ValueError("overrides.vllm is a GRPO setting: vLLM generates GRPO's completions")
         if self.task not in LAID_OUT and self.recipe.max_cut_share is not None:
-            raise ValueError("recipe.max_cut_share is an SFT setting and a DPO setting")
+            raise ValueError("recipe.max_cut_share is a setting of SFT, DPO, KTO and ORPO")
         if self.task != "sft" and self.recipe.source_weights is not None:
             raise ValueError("recipe.source_weights is an SFT setting")
         if self.task != "sft" and self.recipe.answers_only is not None:
-            raise ValueError("recipe.answers_only is an SFT setting; the loss of DPO and GRPO is on the answers "
+            raise ValueError("recipe.answers_only is an SFT setting; the other tasks' losses are on the answers "
                              "already")
         if self.task != "sft" and self.recipe.vision_layers is not None:
             raise ValueError("recipe.vision_layers is an SFT setting: the other tasks train on text")
@@ -1031,16 +1066,21 @@ class TrainingJob:
                 or (isinstance(self.report_to, (list, tuple)) and all(isinstance(r, str) for r in self.report_to))):
             raise ValueError(f"report_to must be a name such as 'mlflow', or a list of names, not {self.report_to!r}")
 
-    def _check_dpo(self) -> None:
-        """What a DPO job refuses."""
+    def _check_preference(self) -> None:
+        """What a DPO, KTO or ORPO job refuses."""
+        task = self.task.upper()
         if self.method in ("fp8", "nvfp4"):
-            raise NotImplementedError(f"method={self.method!r}: DPO trains with 'lora' or 'qlora'")
+            raise NotImplementedError(f"method={self.method!r}: {task} trains with 'lora' or 'qlora'")
         if self.recipe.dropout:
-            raise ValueError("recipe.dropout: DPO compares the model with the one it started from, and TRL trains it "
-                             "without dropout; leave it unset or 0")
+            raise ValueError(f"recipe.dropout: {task} compares log-probabilities, and TRL trains it without dropout; "
+                             "leave it unset or 0")
         if self.recipe.tokens_per_update is not None:
-            raise ValueError("recipe.tokens_per_update is an SFT setting; DPO's batch counts pairs, "
-                             "recipe.effective_batch")
+            raise ValueError(f"recipe.tokens_per_update is an SFT setting; {task}'s batch counts "
+                             f"{'answers' if self.task == 'kto' else 'pairs'}, recipe.effective_batch")
+        if self.task == "kto" and self.overrides.micro_batch is not None \
+                and self.overrides.micro_batch < KTO_MICRO_BATCH_MIN:
+            raise ValueError(f"overrides.micro_batch={self.overrides.micro_batch}: KTO compares each answer with "
+                             f"others of its forward pass, which takes {KTO_MICRO_BATCH_MIN} examples at least")
 
     def _check_choice(self) -> None:
         """What a choice job takes (see meepsquared._choice_job), and what it refuses."""
@@ -1200,7 +1240,7 @@ class TrainingJob:
             if self.task == "sft":
                 return self._reuse_sft(earlier, reused_from)
             raise MeasureAgain(f"a {self.task} plan reuses no measurements")
-        if self.task in ("sft", "dpo", "grpo"):
+        if self.task in (*LAID_OUT, "grpo"):
             fit = self._fitting()
             if not fit.fits and not self.overrides.swap:
                 return self._unfitted_plan(fit)
@@ -1270,7 +1310,7 @@ class TrainingJob:
                     memory_request_bytes=earlier.memory_request_bytes, measurements=carried)
 
     def _fitting(self):
-        """What an SFT, DPO or GRPO job loads and whether it fits (meepsquared._fit), decided once. A resumed training
+        """What a job loads and whether it fits (meepsquared._fit), decided once. A resumed training
         loads what its first session loaded; a model given loaded, what it is; off a CUDA GPU, or on several, auto
         mode's method is LoRA, as the memory is not read here."""
         from meepsquared import _checkpointing, _fit
@@ -1317,10 +1357,11 @@ class TrainingJob:
         fit = _fit.choose(shape, free, margin, self.method, recipe.max_length, MAX_LENGTH,
                           recipe.rank if recipe.rank is not None else RANK,
                           _checkpointing.optimizer_state_bytes(optimizer),
-                          # DPO's loss never builds the logits, with or without Liger
-                          liger=overrides.liger is not False or self.task == "dpo",
+                          # Of the preference tasks, no loss builds the logits, with or without Liger
+                          liger=overrides.liger is not False or self.task in PREFERENCE,
                           may_cut=self.task in LAID_OUT and not images, methods=methods,
-                          rows=2 if self.task == "dpo" else 1)
+                          # A pair's two answers, or the two examples KTO's forward pass takes at least
+                          rows=2 if self.task in PREFERENCE else 1)
         if way is not None:
             fit = dataclasses.replace(fit, swap=way)
         self._fit = fit
@@ -1350,7 +1391,7 @@ class TrainingJob:
                     free_bytes=fit.free, decisions=_ordered(decisions), fits=False, needed_bytes=fit.need.total)
 
     def trainer(self):
-        """TRL's SFTTrainer, DPOTrainer or GRPOTrainer, set up as train() would run it, not trained."""
+        """TRL's trainer of the task, set up as train() would run it, not trained."""
         return self._prepare().trainer
 
     def train(self, resume: bool = False, stop_file=None, status_file=None, stop_on_sigterm: bool = False,
@@ -1388,7 +1429,7 @@ class TrainingJob:
     def _train(self, resume: bool, stop, status, losses_file=None) -> Result:
         import torch
 
-        if not resume and self.task in ("sft", "dpo", "grpo"):
+        if not resume and self.task in (*LAID_OUT, "grpo"):
             fit = self._fitting()
             if not fit.fits and not self.overrides.swap:
                 raise RuntimeError(f"this training does not fit the memory it has: it {fit.memory_text()}. "
@@ -1769,7 +1810,7 @@ class TrainingJob:
                                  "meepsquared sends the trained weights to vLLM under their checkpoint names"))
 
     def preprocess(self, cache_dir, cores: Optional[int] = None, say=print):
-        """SFT's or DPO's data tokenized, checked and cut, into `<cache_dir>/<key>` (see meepsquared._preprocess); found
+        """The data tokenized, checked and cut, into `<cache_dir>/<key>` (see meepsquared._preprocess); found
         there when made before from the same inputs. Returns the Outcome: folder, key, found, report."""
         from meepsquared import _preprocess
 
@@ -1787,14 +1828,12 @@ class TrainingJob:
         model with compiled layers to a multiple (see meepsquared._trl), and the
         Loading says so.
         """
-        from trl import DPOConfig, DPOTrainer, SFTConfig, SFTTrainer
-
         from meepsquared import _batches, _checkpointing, _trl
 
-        dpo = self.task == "dpo"
-        trainer_cls, config_cls = (DPOTrainer, DPOConfig) if dpo else (SFTTrainer, SFTConfig)
-        # DPOTrainer takes tokenized pairs as they are (meepsquared._preference.skip_tokenized)
-        as_it_is = {} if dpo else {"dataset_kwargs": {"skip_prepare_dataset": True}}
+        preference = self.task in PREFERENCE
+        trainer_cls, config_cls = _trl_classes(self.task)
+        # The preference trainers take tokenized answers as they are (see meepsquared._preference)
+        as_it_is = {} if preference else {"dataset_kwargs": {"skip_prepare_dataset": True}}
         base = peft_model.get_base_model()
         forward = base.__dict__.get("forward")
         was = peft_model._meepsquared_gradient_checkpointing, peft_model._meepsquared_compile_layers
@@ -1809,7 +1848,7 @@ class TrainingJob:
                                                   **as_it_is, **args),
                                   train_dataset=dataset, eval_dataset=eval_dataset, processing_class=tokenizer)
         finally:
-            if dpo:
+            if preference:
                 # The trainer that trains puts its own forward on the model
                 base.__dict__.pop("forward", None)
                 if forward is not None:
@@ -1822,7 +1861,7 @@ class TrainingJob:
 
     def _data(self, peft_model, tokenizer, folder, kind: str, markers, answer_args: dict, max_length: int,
               args: dict) -> _Data:
-        """SFT's or DPO's data as preprocessed in `folder` (see meepsquared._preprocess), memory-mapped, after the check
+        """The data as preprocessed in `folder` (see meepsquared._preprocess), memory-mapped, after the check
         that the folder was made from this job's inputs."""
         from meepsquared import _preprocess, _vision
 
@@ -1885,7 +1924,7 @@ class TrainingJob:
             return self._prepared
         import torch
 
-        from trl import DPOConfig, GRPOConfig, SFTConfig
+        from trl import GRPOConfig
 
         from meepsquared import (_allocator, _batches, _checkpointing, _compile, _data_checks, _fused, _liger,
                                  _milestones, _moe, _mps, _preference, _preprocess, _selective, _sessions,
@@ -2034,15 +2073,16 @@ class TrainingJob:
 
         # The batch. By default it counts examples (GRPO: completions, as TRL's batches do). With
         # Recipe(tokens_per_update=...), SFT counts it in tokens instead: a budget per update, each
-        # micro-batch holding as many conversations as fit its share (meepsquared._batches). DPO counts pairs,
-        # each two sequences of the micro-batch. SFT's and DPO's micro-batches are laid out ahead for the whole
+        # micro-batch holding as many conversations as fit its share (meepsquared._batches). DPO and ORPO count
+        # pairs, each two sequences of the micro-batch. All but GRPO's micro-batches are laid out ahead for the whole
         # training, in a seeded order, and the largest of them is measured; the trainer then trains that layout.
         # GRPO's micro-batch is measured at its bound, rows of max_length. The checkpointed layers follow from the
         # batch measured.
         world = int(os.environ.get("WORLD_SIZE", 1))
         by_tokens = self.task == "sft" and recipe.tokens_per_update is not None
         measured_budget = recipe.tokens_per_update == AUTO
-        effective_auto, effective_why = by_size["effective_batch"]
+        effective_auto, effective_why = (by_size["effective_batch"] if self.task != "kto"
+                                         else (KTO_EFFECTIVE_BATCH, KTO_BATCH_SOURCE))
         layer_count = len(_checkpointing.layers(peft_model))
         if overrides.checkpointed_layers is not None and overrides.checkpointed_layers > layer_count:
             raise ValueError(f"overrides.checkpointed_layers={overrides.checkpointed_layers}, and the model has "
@@ -2063,8 +2103,8 @@ class TrainingJob:
         # A resumed training keeps the first session's batch and layout, and measures nothing
         measure = (need_auto or device.type in ("cuda", "mps")) and first is None
         measured = {}
-        # SFT and DPO: the data as preprocessed, memory-mapped (see _data); the micro-batches are laid out
-        # from the examples' lengths
+        # All but GRPO: the data as preprocessed, memory-mapped (see _data); the micro-batches are laid out from the
+        # examples' lengths
         prepared, lengths, loading, markers, answer_args, data = None, None, None, None, {}, None
         trainer_answer_args = {}
         # The evaluation set, preprocessed alike; with eval_share, held out of the training data
@@ -2072,14 +2112,14 @@ class TrainingJob:
         eval_prepared, held = None, 0
         base_args = {"output_dir": output, "bf16": base_dtype == torch.bfloat16, "fp16": base_dtype == torch.float16,
                      "use_cpu": device.type == "cpu"}
-        pairs = self.task == "dpo"
+        preference, pairs = self.task in PREFERENCE, self.task in _preference.PAIRED
 
         def lengths_of(tokenized) -> list:
-            """The tokens of each sequence: an example of SFT's, each answer of a pair of DPO's with its prompt."""
-            return _preference.lengths(tokenized, max_length) if pairs else _batches.lengths(tokenized, max_length)
+            """The tokens of each sequence: an example of SFT's, an answer with its prompt for the others."""
+            return (_preference if preference else _batches).lengths(tokenized, max_length)
 
         if self.task in LAID_OUT:
-            if not pairs:
+            if not preference:
                 markers = self._answers(kind, tokenizer, answer_args, decisions, report.get("images"))
             # The preprocessed data carries TRL's labels, built with assistant_only_loss where the plan says so;
             # TRL refuses the setting itself on tokenized data, which it takes for not conversational. Data with
@@ -2091,7 +2131,7 @@ class TrainingJob:
                                   else {})})
             prepared, eval_prepared, loading, held = data.train, data.eval, data.loading, data.held
             decisions.append(data.decision)
-            if not pairs:
+            if not preference:
                 weights_text = (", ".join(f"{kind} rows x{weight:g}" for kind, weight in recipe.source_weights.items())
                                 + "; every other kind x1" if recipe.source_weights is not None else "none")
                 decisions.append(Decision("source_weights", "weights", recipe.source_weights, weights_text,
@@ -2100,7 +2140,7 @@ class TrainingJob:
                                           else "every row's loss weighs the same"))
             lengths = lengths_of(prepared)
         def sequences_of(batches) -> list:
-            """The micro-batches as the sequences they hold, places in `lengths`: a pair of DPO's data holds two."""
+            """The micro-batches as the sequences they hold, places in `lengths`: a pair holds two."""
             return _preference.sequences(batches) if pairs else batches
 
         # With a token budget: the budget of each process in rows (slots) of max_length tokens
@@ -2172,8 +2212,9 @@ class TrainingJob:
             return measured[batch]
 
         # Without a fused loss (Liger off), the output layer's logits and the loss's copies of them, measured apart
-        # (TRL's fused LM head computes DPO's without them)
-        fused_loss = bool(model._meepsquared.get("liger")) or pairs
+        # (TRL's fused LM head computes the preference tasks' without them)
+        fused_loss = bool(model._meepsquared.get("liger")) or preference
+        fewest = KTO_MICRO_BATCH_MIN if self.task == "kto" else 1
         heads = {}
 
         def head(micro: int, budget_rows: Optional[int]) -> int:
@@ -2211,7 +2252,7 @@ class TrainingJob:
                     raise
                 _fused.release(peft_model)
                 _checkpointing.empty_cache()
-                if micro == 1:
+                if micro <= fewest:
                     raise
                 return False
             return _checkpointing.fits(free - reserved(total) - trained_bytes - needed,
@@ -2219,20 +2260,21 @@ class TrainingJob:
 
         def largest_fitting(start: int, smaller: Callable[[int], int], as_budget: bool = False) -> int:
             """From `start` down, by `smaller`: the first micro-batch that fits with every layer checkpointed;
-            as_budget, each one with a budget of its own rows. A training the person chose to swap trains one."""
-            if fit.swap:
-                return 1
+            as_budget, each one with a budget of its own rows. A training the person chose to swap trains the
+            smallest."""
             micro = start
-            while not fits(micro, micro if as_budget else slots):
-                if micro == 1:
-                    rows = 1 if as_budget else slots
-                    every, per_layer, free, total = measurement(1, rows)
-                    raise RuntimeError(f"the smallest micro-batch ({batch_text(1, rows)}) does not fit with every "
+            while fit.swap or not fits(micro, micro if as_budget else slots):
+                if micro == 1 or smaller(micro) < fewest:
+                    if fit.swap:
+                        return micro
+                    rows = micro if as_budget else slots
+                    every, per_layer, free, total = measurement(micro, rows)
+                    raise RuntimeError(f"the smallest micro-batch ({batch_text(micro, rows)}) does not fit with every "
                                        f"layer checkpointed: it holds {_gib(every + per_layer)}, and "
-                                       f"{_gib(free - reserved(total) - trained_bytes - head(1, rows) - _checkpointing.margin(device, free, total))} "
+                                       f"{_gib(free - reserved(total) - trained_bytes - head(micro, rows) - _checkpointing.margin(device, free, total))} "
                                        f"is free beyond the margin, the {_gib(trained_bytes)} of the trainable "
                                        "parameters' gradients and optimizer state" + (" and vLLM's share" if vllm else "")
-                                       + ("" if fused_loss else f" and the {_gib(head(1, rows))} of the output "
+                                       + ("" if fused_loss else f" and the {_gib(head(micro, rows))} of the output "
                                                                 "layer and the loss")
                                        + "; "
                                        "lower recipe.max_length or use method='qlora'")
@@ -2270,6 +2312,10 @@ class TrainingJob:
             if effective % world:
                 raise ValueError(f"effective batch {effective} does not divide among {world} processes")
             per_process = effective // world
+            if per_process < fewest:
+                raise ValueError(f"effective batch {effective} gives each of {world} process"
+                                 f"{'es' if world > 1 else ''} {per_process} example, and KTO compares each answer "
+                                 f"with others of its forward pass, which takes {fewest} at least")
             if overrides.micro_batch is not None and per_process % overrides.micro_batch:
                 raise ValueError(f"overrides.micro_batch={overrides.micro_batch} does not divide the {per_process} "
                                  "examples per update of each process")
@@ -2293,6 +2339,9 @@ class TrainingJob:
             free_bytes = free
             micro_why = (f"the largest share of {share} that fits with every layer checkpointed: "
                          f"{_gib(sum(measurement(micro_auto, slots)[:2]))} for {batch_text(micro_auto, slots)}")
+            if self.task == "kto" and micro_auto < KTO_MICRO_BATCH_ADVISED:
+                micro_why += (f"; TRL's KTO guide advises {KTO_MICRO_BATCH_ADVISED} at least, for the reference point "
+                              "each forward pass estimates")
             checkpoint_why = (f"{figures.text(batch_text(micro, slots))}; free: {free / 2**30:.0f} of "
                               f"{total / 2**30:.0f} GiB, {_gib(trained_bytes)} of it for the gradients and the "
                               f"{optimizer_name} state of {trained_count:,} trainable parameters"
@@ -2386,7 +2435,7 @@ class TrainingJob:
                         f"{REFERENCE_TOKENS:,}) = {math.sqrt(tokens / REFERENCE_TOKENS):.3g} for this batch "
                         f"({RATE_RULE}); {size_why}")
         else:
-            rate_auto, rate_why = (DPO_LEARNING_RATE, DPO_LR_SOURCE) if pairs else (rate_base, size_why)
+            rate_auto, rate_why = PREFERENCE_RATES[self.task] if preference else (rate_base, size_why)
         rate = recipe.learning_rate if recipe.learning_rate is not None else rate_auto
         decisions.append(_decide("learning_rate", "learning rate", recipe.learning_rate, rate_auto,
                                  lambda r: f"{r:g}", rate_why))
@@ -2425,14 +2474,14 @@ class TrainingJob:
                 args[name] = getattr(recipe, name)
         if self.report_to is not None:
             args["report_to"] = list(self.report_to) if isinstance(self.report_to, tuple) else self.report_to
-        if pairs:
-            decisions.append(_decide("beta", "beta", recipe.beta, _default(DPOConfig, "beta"), lambda b: f"{b:g}",
-                                     "TRL's default; higher holds the model closer to the one it started from"))
+        if preference:
+            decisions.append(_decide("beta", "beta", recipe.beta, _default(_trl_classes(self.task)[1], "beta"),
+                                     lambda b: f"{b:g}", f"TRL's default; {BETA_MEANING[self.task]}"))
             if recipe.beta is not None:
                 args["beta"] = recipe.beta
+        if self.task == "kto":
+            args.update(_label_weights(recipe, prepared, decisions))
         if self.task in LAID_OUT:
-            from trl import DPOTrainer, SFTTrainer
-
             args.update(trainer_answer_args)
             # from_pretrained decided whether the model can train padding-free, and why not
             padding_free_auto = model._meepsquared["padding_free"]
@@ -2441,8 +2490,8 @@ class TrainingJob:
                 raise ValueError(f"overrides.padding_free=True, and this model cannot train padding-free: {refusal}")
             if overrides.padding_free is not None:
                 args["padding_free"] = overrides.padding_free
-            if not pairs:
-                # Tokenized already, for the layout of the batches; DPOTrainer sees that itself (see _preference)
+            if not preference:
+                # Tokenized already, for the layout of the batches; the others see that themselves (see _preference)
                 args["dataset_kwargs"] = {"skip_prepare_dataset": True}
             if eval_prepared is not None:
                 # Evaluated every eval_every steps, in micro-batches of the training's size, the loss alone
@@ -2450,7 +2499,7 @@ class TrainingJob:
                 every = self.eval_every if self.eval_every is not None else every_auto
                 args.update(eval_strategy="steps", eval_steps=every, per_device_eval_batch_size=micro,
                             prediction_loss_only=True)
-            trainer_cls, config = (DPOTrainer, DPOConfig) if pairs else (SFTTrainer, SFTConfig)
+            trainer_cls, config = _trl_classes(self.task)
             trainer = trainer_cls(model=peft_model, args=config(max_length=max_length, **args),
                                   train_dataset=prepared, eval_dataset=eval_prepared, processing_class=tokenizer)
             if markers is not None:
@@ -2473,7 +2522,7 @@ class TrainingJob:
                                   train_dataset=dataset, processing_class=tokenizer)
             decisions.append(Decision("padding_free", "batches", False, "padded", "GRPO's batches are TRL's"))
 
-        # The steps as the trainer will count them, and the warm-up from them. SFT and DPO train the
+        # The steps as the trainer will count them, and the warm-up from them. All but GRPO train the
         # micro-batches laid out for the measurement (meepsquared._batches)
         if self.task in LAID_OUT:
             laid = laid_out(micro, slots)
@@ -2575,7 +2624,7 @@ class TrainingJob:
                                                              not loading.padded, loading.multiple)
             largest = max(trained_shapes, key=lambda s: s.tokens)
             median = _checkpointing.median_batch(trained_shapes)
-            inputs_of = (_preference.inputs_of(_preference.answer_share(prepared)) if pairs
+            inputs_of = (_preference.inputs_of(_preference.answer_share(prepared), self.task) if preference
                          else _sessions.language_model_inputs)
             if images:
                 # The job's own micro-batches: with images, a batch cannot be made from its lengths alone
@@ -2758,7 +2807,8 @@ ORDER = ["gpus", "method", "fit", "loading", "allocator_cap", "weights", "attent
          "micro_batch",
          "accumulation", "order", "rank",
          "alpha", "dropout", "targets", "vision_layers", "experts", "optimizer", "learning_rate", "schedule", "warmup_steps",
-         "max_grad_norm", "weight_decay", "beta", "length", "duration", "shares", "memory", "measurements", "evaluation",
+         "max_grad_norm", "weight_decay", "beta", "desirable_weight", "undesirable_weight", "length", "duration",
+         "shares", "memory", "measurements", "evaluation",
          "milestones",
          "milestone_weights", "milestone_engine",
          "data_checks",
@@ -2805,6 +2855,43 @@ def _loss_on(answers: bool) -> str:
     return "the answers only" if answers else "every token"
 
 
+def _trl_classes(task: str) -> tuple:
+    """(TRL's trainer, its config) of a task whose micro-batches are laid out ahead."""
+    import trl
+
+    if task == "orpo":
+        from trl.experimental.orpo import ORPOConfig, ORPOTrainer
+
+        return ORPOTrainer, ORPOConfig
+    return {"sft": (trl.SFTTrainer, trl.SFTConfig), "dpo": (trl.DPOTrainer, trl.DPOConfig),
+            "kto": (trl.KTOTrainer, trl.KTOConfig)}[task]
+
+
+def _label_weights(recipe, prepared, decisions: list) -> dict:
+    """KTO's weights of the two kinds of answers, as KTOConfig takes them, and the plan's lines for them. A weight
+    given by hand leaves the other at 1."""
+    from meepsquared import _preference
+
+    labels = prepared.with_format("arrow")[_preference.LABEL]
+    desirable = len(prepared) - labels.to_pylist().count(False)
+    undesirable = len(prepared) - desirable
+    names = ("desirable_weight", "undesirable_weight")
+    given = any(getattr(recipe, name) is not None for name in names)
+    chosen = _preference.label_weights(desirable, undesirable)
+    counts = f"{desirable:,} desirable and {undesirable:,} undesirable answers train"
+    low, high = _preference.BALANCE
+    why = (f"{counts}; the smallest weight on the rarer kind that brings the weighted counts to between {low:g} and "
+           f"{high:.3g} desirable for each undesirable one (the KTO paper, Eq. 8)")
+    args = {}
+    for name, auto in zip(names, chosen):
+        value = getattr(recipe, name)
+        decisions.append(_decide(name, name.replace("_weight", ""), value, 1.0 if given and value is None else auto,
+                                 lambda weight: f"loss x{weight:.3g}",
+                                 "1, as the other weight was given by hand" if given and value is None else why))
+        args[name] = value if value is not None else 1.0 if given else auto
+    return args
+
+
 def _on_off(on: bool) -> str:
     return "on" if on else "off"
 
@@ -2813,7 +2900,7 @@ def _liger_text(args) -> str:
     if not args.use_liger_kernel:
         return "off"
     config = args.liger_kernel_config or {}
-    # TRL's fused LM head computes DPO's loss in place of Liger's
+    # TRL's fused LM head computes the preference tasks' loss in place of Liger's
     fused_loss = config.get("fused_linear_cross_entropy") is not False
     if config.get("rms_norm") is False:
         return f"{'the fused loss only' if fused_loss else 'nothing'}, as the layers are compiled"

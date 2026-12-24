@@ -179,10 +179,10 @@ def test_the_reference_runs_the_compiled_layers_that_train(tokenizer, tmp_path, 
 
 
 def test_every_trainer_with_a_reference_pass_keeps_the_layout():
-    from trl.trainer import dpo_trainer, grpo_trainer
+    from trl.trainer import dpo_trainer, grpo_trainer, kto_trainer
 
     model = adapted(checkpointing=1)
-    for module in (dpo_trainer, grpo_trainer):
+    for module in (dpo_trainer, grpo_trainer, kto_trainer):
         with module.disable_gradient_checkpointing(model, None):
             assert _checkpointing.kinds(model) == ["none", "none"]
         assert _checkpointing.kinds(model) == ["whole", "none"]

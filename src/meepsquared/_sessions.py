@@ -52,7 +52,8 @@ PLAN_FILE = "meepsquared-plan.json"
 SAME_ON_RESUME = ("tokens_per_update", "effective_batch", "micro_batch", "accumulation", "order", "length",
                   "max_length", "padding_free", "answers_only", "evaluation", "data_checks", "source_weights",
                   "rank", "alpha", "dropout", "targets", "experts", "optimizer", "learning_rate", "schedule",
-                  "warmup_steps", "max_grad_norm", "weight_decay", "beta", "data", "choice_head", "set_layers",
+                  "warmup_steps", "max_grad_norm", "weight_decay", "beta", "desirable_weight",
+                  "undesirable_weight", "data", "choice_head", "set_layers",
                   "none_output", "candidates_per_pass", "head_learning_rate", "head_only", "start_from")
 # The warm-up steps time_steps runs before it times any
 TIMING_WARMUP = 1
@@ -406,7 +407,8 @@ def time_steps(trainer, shape, accumulation: int, steps: int, eval_shape=None,
     # The loss is the trainer's own (compute_loss), as the training computes it: TRL's fused LM head or Liger's
     # fused loss never build the full logits. compute_loss also adds to the trainer's logged metrics and token
     # count, which are put back after.
-    metrics = copy.deepcopy(getattr(trainer, "_metrics", None))
+    metrics = {name: copy.deepcopy(getattr(trainer, name)) for name in ("_metrics", "_stored_metrics")
+               if hasattr(trainer, name)}
     total_tokens = getattr(trainer, "_total_train_tokens", None)
 
     def step() -> None:
@@ -474,8 +476,8 @@ def time_steps(trainer, shape, accumulation: int, steps: int, eval_shape=None,
                 parameter.copy_(saved)
                 parameter.grad = None
         del optimizer
-        if metrics is not None:
-            trainer._metrics = metrics
+        for name, logged in metrics.items():
+            setattr(trainer, name, logged)
         if total_tokens is not None:
             trainer._total_train_tokens = total_tokens
         torch.random.set_rng_state(cpu_rng)

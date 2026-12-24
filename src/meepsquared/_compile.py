@@ -179,7 +179,7 @@ def apply(model, backend: str = "inductor", passes: int = 1) -> int:
     a new sequence length compiles once for all of them, not once per layer.
     Dynamo's recompile limit is raised so that every kind of layer within a
     class keeps its compiled code (see recompile_limit_for), in each of the
-    `passes` a step makes: DPO runs the layers with the adapter and gradients,
+    `passes` a step makes: DPO and KTO run the layers with the adapter and gradients,
     and without them.
     """
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
