@@ -44,7 +44,7 @@ def test_two_processes_train_with_unused_parameter_search_off(tmp_path):
     assert all(r["world"] == 2 and r["find_unused"] is False and r["steps"] == 1 for r in results)
 
 
-@pytest.mark.parametrize("task", ["sft", "dpo"])
+@pytest.mark.parametrize("task", ["sft", "dpo", "kto", "orpo"])
 def test_each_process_trains_its_share_of_the_micro_batches_laid_out(tmp_path, monkeypatch, task):
     monkeypatch.setenv("TASK", task)
     script = Path(__file__).parent / "ddp" / "train_job_two_processes.py"

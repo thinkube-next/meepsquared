@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Run by test_ddp.py under torchrun with 2 CPU processes: a TrainingJob of four steps over two epochs.
-# With TASK=dpo it trains pairs of answers. Each process records the batches it trains, and prints
+# With TASK=dpo, kto or orpo it trains pairs of answers. Each process records the batches it trains, and prints
 # whether they are its share of the micro-batches meepsquared laid out, as Accelerate gives them.
 import json
 import os
@@ -29,28 +29,30 @@ model._meepsquared = {"padding_free": True, "liger": False}
 data = Dataset.from_dict({"text": ["the hare runs fast", "and the sloth sleeps", "the sloth runs", "the hare sleeps",
                                    "the hare", "the sloth runs fast"]})
 task = os.environ.get("TASK", "sft")
-if task == "dpo":
+if task != "sft":
     data = Dataset.from_dict({"prompt": ["the hare", "the sloth", "and the hare", "and the sloth", "the fast hare",
                                          "the fast sloth"],
                               "chosen": [" runs", " sleeps", " runs fast", " sleeps", " runs", " runs fast"],
                               "rejected": [" sleeps fast", " runs", " sleeps", " runs fast", " sleeps", " runs"]})
 # 4 examples per update, 2 on each process, one per micro-batch: 3 micro-batches an epoch on each
-# process, 2 updates an epoch; 4 steps take two epochs
+# process, 2 updates an epoch; 4 steps take two epochs. KTO trains the 6 pairs as 12 answers, 2 per micro-batch
+micro = 2 if task == "kto" else 1
 job = m2.TrainingJob(model=model, tokenizer=tokenizer, data=data, task=task, steps=4, output=os.environ["OUT"],
                      preprocessed=os.environ.get("PREPROCESSED"),
-                     recipe=m2.Recipe(effective_batch=4, optimizer="adamw_torch"),
-                     overrides=m2.Overrides(micro_batch=1, checkpointed_layers=0))
+                     recipe=m2.Recipe(effective_batch=4 * micro, optimizer="adamw_torch"),
+                     overrides=m2.Overrides(micro_batch=micro, checkpointed_layers=0))
 if os.environ.get("PREPROCESS_ONLY"):
     # Run alone, before the launch: the data preprocessed, its folder printed
     print(job.preprocess(os.environ["PREPROCESS_ONLY"]).folder)
     raise SystemExit(0)
 trainer = job.trainer()
 seen = []
+ids = "chosen_input_ids" if task == "orpo" else "input_ids"
 step = trainer.training_step
 
 
 def recording(model, inputs, *args, **kwargs):
-    seen.append(inputs["input_ids"].tolist())
+    seen.append(inputs[ids].tolist())
     return step(model, inputs, *args, **kwargs)
 
 
@@ -61,7 +63,7 @@ rank = int(os.environ["RANK"])
 shares = [_batches.share(batches, laid.batch_size, laid.loading.drop_last, laid.loading, rank)[1]
           for batches in laid.epochs]
 mine, steps = _batches.trained_by(shares, laid.per_epoch, 2, 4)
-expected = [trainer.data_collator([trainer.train_dataset[i] for i in batch])["input_ids"].tolist() for batch in mine]
+expected = [trainer.data_collator([trainer.train_dataset[i] for i in batch])[ids].tolist() for batch in mine]
 # A file per process: the processes' printed lines can interleave
 Path(os.environ["OUT"], f"result-{rank}.json").write_text(json.dumps(
     {"rank": rank, "same": seen == expected, "batches": len(seen), "steps": result.steps, "planned": steps,

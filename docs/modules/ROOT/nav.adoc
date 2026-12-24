@@ -6,6 +6,8 @@
 ** xref:images.adoc[Images]
 ** xref:mixture-of-experts.adoc[Mixture of experts]
 ** xref:dpo.adoc[DPO]
+** xref:kto.adoc[KTO]
+** xref:orpo.adoc[ORPO]
 ** xref:grpo.adoc[GRPO]
 ** xref:tagging.adoc[Tagging and parsing]
 ** xref:choice.adoc[Choosing among candidates]

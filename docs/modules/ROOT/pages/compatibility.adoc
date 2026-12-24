@@ -35,7 +35,7 @@ Python 3.12, PyTorch 2.14 or 2.11 with CUDA from your environment, and the exact
 | SFT with LoRA and QLoRA, frozen weights in FP8, mixture of experts, GRPO generating with Transformers and with vLLM, shard-by-shard loading.
 
 | 2 × NVIDIA RTX 3090, 24 GB each, PCIe without NVLink
-| One GPU, DDP, FSDP2, QLoRA with DDP and FSDP2, a model spread over both; DPO with LoRA and QLoRA, on one GPU and with DDP.
+| One GPU, DDP, FSDP2, QLoRA with DDP and FSDP2, a model spread over both; DPO, KTO and ORPO with LoRA and QLoRA, on one GPU and with DDP.
 |===
 
 == Models

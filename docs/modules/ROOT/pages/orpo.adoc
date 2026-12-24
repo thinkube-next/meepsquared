@@ -1,0 +1,74 @@
+= ORPO
+:page-type: concept
+
+_Learning a task and a preference in one training, with TRL's ORPOTrainer on a Meep² model._
+
+.TL;DR
+`m2.TrainingJob(model=..., data=pairs, task="orpo")` trains ORPO with TRL's `ORPOTrainer`. The data has a `chosen` and a `rejected` answer for each prompt, as for DPO. There is no reference model. The loss is TRL's. Meep² packs the answers of a batch without padding, and never holds the full logits in memory.
+
+== Overview
+
+ORPO (Odds Ratio Preference Optimization) does two things at once. It teaches the model to write the chosen answer, as supervised fine-tuning does, and to prefer it to the rejected one. It compares the two answers with each other, not with a reference model.
+
+ORPO can start from a base model, without SFT before it. When the model already does the task and only its preferences should change, use xref:dpo.adoc[DPO], which holds it close to where it started.
+
+== A training job
+
+[source,python]
+----
+import meepsquared as m2
+
+job = m2.TrainingJob(model="Qwen/Qwen3.5-4B", data="trl-lib/ultrafeedback_binarized", task="orpo",
+                     method="qlora", steps=500, eval_share=0.01)
+print(job.plan())
+job.train().save("orpo-adapter")
+----
+
+`method` is `"lora"` or `"qlora"`. ORPO does not train with `"fp8"`.
+
+== The data
+
+The data is the same as DPO's: pairs of answers, checked and cut in the same way. See xref:dpo.adoc#_the_data[DPO].
+
+== The settings
+
+* *`beta`* is 0.1, TRL's default. It is the weight of preferring the chosen answer, beside learning to write it. The ORPO paper calls it λ.
+* *The learning rate* is 8e-6, the ORPO paper's.
+* *The effective batch* counts pairs. A pair is two sequences, so 8 pairs are 16 sequences in the memory Meep² measures.
+
+Set another with `m2.Recipe(beta=..., learning_rate=..., effective_batch=...)`.
+
+== What to look at
+
+TRL logs these, beside the loss:
+
+* `nll_loss`: the loss of writing the prompt and the chosen answer. It should fall, as in SFT.
+* `log_odds_chosen`: how much more likely the chosen answer is than the rejected one. It should rise.
+* `rewards/accuracies`: the share of pairs whose chosen answer is the more likely one.
+
+`eval_data` or `eval_share` gives the same loss on pairs the training does not see (see xref:training-job.adoc#_evaluation[Evaluation]). Read some answers of the trained model before you use it.
+
+== With your own ORPOConfig
+
+[source,python]
+----
+import meepsquared as m2
+from trl.experimental.orpo import ORPOConfig, ORPOTrainer
+
+model, tokenizer = m2.MeepLanguageModel.from_pretrained("Qwen/Qwen3.5-4B", max_seq_length=1024, load_in_4bit=True)
+model = m2.MeepLanguageModel.get_peft_model(model, r=16, lora_alpha=16)
+
+trainer = ORPOTrainer(
+    model=model, processing_class=tokenizer, train_dataset=pairs,
+    args=ORPOConfig(output_dir="out", per_device_train_batch_size=4, learning_rate=8e-6, max_length=1024, bf16=True),
+)
+trainer.train()
+----
+
+TRL keeps ORPO in its experimental part, and prints a notice when it is imported: its interface may change between versions of TRL.
+
+== What Meep² sets up
+
+* *Packed batches*, as for xref:dpo.adoc#_what_meep_sets_up[DPO]. `Overrides(padding_free=False)`, or `padding_free=False` in the `ORPOConfig`, pads them. Meep² adds that setting to TRL's config.
+* *No full logits.* TRL's `ORPOTrainer` holds a score for every word of the vocabulary at every token. Meep² computes the same loss with the fused output layer TRL uses for DPO, a part at a time. The metrics `logits/chosen` and `logits/rejected` then average the real tokens alone, where TRL averages the padding too.
+* *Checkpointing.* The layers to recompute are measured on the longest pairs.

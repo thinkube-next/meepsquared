@@ -159,14 +159,20 @@ def measured_shape(trainer, kind: str, max_length: int, lengths=None) -> tuple:
         count = len(shape.lengths) if shape.lengths is not None else shape.rows
         return shape, (f"the data's {count} longest examples, {shape.text()}: the bound, as the trainer orders its "
                        "batches itself")
-    if kind == "dpo" and isinstance(trainer.train_dataset, Dataset):
+    if kind == "kto" and isinstance(trainer.train_dataset, Dataset):
+        flat = _preference.lengths(trainer.train_dataset, max_length)
+        shape = _checkpointing.longest_examples(flat, micro, max_length, bool(args.padding_free),
+                                                None if args.padding_free else args.pad_to_multiple_of)
+        return shape, (f"the data's {min(micro, len(flat))} longest answers with their prompts, {shape.text()}: the "
+                       "bound, as the trainer orders its batches itself")
+    if kind in _preference.PAIRED and isinstance(trainer.train_dataset, Dataset):
         flat = _preference.lengths(trainer.train_dataset, max_length)
         # Computed without the padding, a batch's own padding to a multiple counts for nothing
         shape = _preference.longest_pairs(flat, micro, bool(args.padding_free),
                                           None if args.padding_free else args.pad_to_multiple_of)
         return shape, (f"the data's {min(micro, len(flat) // 2)} longest pairs, {shape.text()}: the bound, as the "
                        "trainer orders its batches itself")
-    if kind == "dpo":
+    if kind in _preference.PAIRED:
         shape = _checkpointing.Shape(2 * micro, max_length)
         return shape, f"{shape.text()}, the bound: a streamed dataset has no lengths ahead"
     why = "GRPO generates its completions as it trains" if kind == "grpo" else "a streamed dataset has no lengths ahead"
@@ -274,9 +280,15 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
 
     config_init = config_cls.__init__
 
+    # The settings of the batches meepsquared packs or pads itself, where TRL's config has no field for them
+    added = {name: default for name, default in (("padding_free", False), ("pad_to_multiple_of", None))
+             if kind in _preference.TASKS and name not in config_cls.__dataclass_fields__}
+
     @functools.wraps(config_init)
     def config_init_recording(self, *args, **kwargs):
-        config_init(self, *args, **kwargs)
+        config_init(self, *args, **{name: value for name, value in kwargs.items() if name not in added})
+        for name, default in added.items():
+            object.__setattr__(self, name, kwargs.get(name, default))
         # A setting given under either of its names is recorded under the older one
         object.__setattr__(self, _GIVEN, {_CHECKPOINTING_NAMES.get(name, name) for name in kwargs})
 
@@ -290,7 +302,7 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
         bound = signature.bind(*call_args, **call_kwargs)
         model, args = bound.arguments.get("model"), bound.arguments.get("args")
         info = getattr(model, "_meepsquared", None)
-        cut_to, images, longest, end_to_end, packed_pairs = None, False, None, False, False
+        cut_to, images, longest, end_to_end, packed = None, False, None, False, False
         if info is not None:
             if args is None:
                 name = str(model.config._name_or_path).rstrip("/").split("/")[-1]
@@ -302,13 +314,13 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
                 longest = args.max_length if "max_length" in given else None
                 longest = model.max_seq_length if longest is None else longest
                 args.max_length = None
-            if kind == "dpo":
-                _preference.check_model(info, args)
-                packed_pairs = args.padding_free if "padding_free" in given else info["padding_free"]
-                if packed_pairs and not info["padding_free"]:
+            if kind in _preference.TASKS:
+                _preference.check_model(info, args, kind.upper())
+                packed = args.padding_free if "padding_free" in given else info["padding_free"]
+                if packed and not info["padding_free"]:
                     raise ValueError("padding_free=True, and this model cannot train padding-free: "
                                      f"{info.get('padding_free_reason')}")
-                args.padding_free = packed_pairs
+                args.padding_free = packed
             if kind == "sft" and "padding_free" not in given:
                 own_collator = images and bound.arguments.get("data_collator") is not None
                 args.padding_free = info["padding_free"] and not own_collator
@@ -319,13 +331,13 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
                     and args.max_length is not None):
                 # Set by meepsquared or given in the config alike: TRL 1.x refuses the pair
                 cut_to, args.max_length = args.max_length, None
-            if (kind in ("sft", "dpo") and getattr(model, "_meepsquared_compile_layers", False)
+            if (kind != "grpo" and getattr(model, "_meepsquared_compile_layers", False)
                     and not args.padding_free and "pad_to_multiple_of" not in given):
                 # Compiled layers recompile for each new sequence length, and Dynamo
                 # stops compiling after 8; padded to a multiple of 128, lengths up to
                 # 1024 take at most 8 values
                 args.pad_to_multiple_of = COMPILED_PAD_MULTIPLE
-            if (kind in ("sft", "dpo") and next(model.parameters()).device.type == "mps" and not args.padding_free
+            if (kind != "grpo" and next(model.parameters()).device.type == "mps" and not args.padding_free
                     and "pad_to_multiple_of" not in given):
                 # Apple's GPU builds and keeps a Metal graph for each new shape: a padded batch of each length adds
                 # graphs that are never freed, and the process grew from 6 to 15 GB over 18 steps of
@@ -349,6 +361,16 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
                 # fused_lora gives the MLP its own fused forward, which Liger's would
                 # replace when the Trainer applies Liger in train() (Transformers 5.20)
                 args.liger_kernel_config = {**(args.liger_kernel_config or {}), "swiglu": False, "geglu": False}
+            if kind == "orpo":
+                # The batches go to _preference.fused_forward, which reads more than the model's own inputs
+                args.remove_unused_columns = False
+                if args.use_liger_kernel:
+                    if (args.liger_kernel_config or {}).get("fused_linear_cross_entropy"):
+                        raise ValueError("liger_kernel_config fused_linear_cross_entropy=True: Liger's fused loss "
+                                         "replaces the model's forward, and ORPO's figures come from TRL's fused LM "
+                                         "head; leave it out")
+                    args.liger_kernel_config = {**(args.liger_kernel_config or {}),
+                                                "fused_linear_cross_entropy": False}
             if _checkpointing.selective_possible(model):
                 _rope_off_for_selective(args, given)
             if getattr(args, "fsdp", None):
@@ -380,21 +402,26 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
                 if checkpointing in _checkpointing.AUTO and (getattr(args, "fsdp", None) or info.get("split")):
                     raise ValueError("use_gradient_checkpointing='auto' measures one GPU's memory; under FSDP or "
                                      "with a model spread over GPUs, give True, False or a number of layers")
-        if end_to_end or packed_pairs:
+        if end_to_end or packed:
             args.padding_free = False
         try:
             trainer_init(*bound.args, **bound.kwargs)
         finally:
-            if end_to_end or packed_pairs:
+            if end_to_end or packed:
                 args.padding_free = True
             if cut_to is not None:
                 args.max_length = cut_to
         trainer = bound.arguments["self"]
-        if info is not None and kind == "dpo":
-            _preference.drop_new_reference(trainer.model)
-            if packed_pairs:
-                base = trainer.model.get_base_model() if hasattr(trainer.model, "get_base_model") else trainer.model
+        if info is not None and kind in _preference.TASKS:
+            base = trainer.model.get_base_model() if hasattr(trainer.model, "get_base_model") else trainer.model
+            if kind in _preference.REFERENCED:
+                _preference.drop_new_reference(trainer.model)
+            else:
+                _preference.add_fused_head(base)
+            if packed:
                 _preference.pack(base)
+            if kind == "kto" and trainer.calculate_KL and bound.arguments.get("data_collator") is None:
+                trainer.data_collator = _preference.WithMismatched(trainer.data_collator)
         if cut_to is not None:
             trainer.data_collator = CutToLength(trainer.data_collator, cut_to)
         if end_to_end:
@@ -435,7 +462,8 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
             # leaves selective recomputation out of the choice
             rope_kept = (args.use_liger_kernel and "liger_kernel_config" in given
                          and (args.liger_kernel_config or {}).get("rope") is not False)
-            cut_at = args.max_length if kind == "dpo" and args.max_length is not None else model.max_seq_length
+            cut_at = (args.max_length if kind in _preference.TASKS and args.max_length is not None
+                      else model.max_seq_length)
             shape, batch = measured_shape(trainer, kind, longest if images else cut_at,
                                           lengths)
             layout = _checkpointing.resolve_auto(
@@ -449,14 +477,14 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
         if info is not None and getattr(model, "_meepsquared_compile_layers", False):
             from meepsquared import _compile
 
-            _compile.apply(trainer.model, passes=2 if kind == "dpo" else 1)
+            _compile.apply(trainer.model, passes=2 if kind in _preference.REFERENCED else 1)
 
     trainer_init_from_model._meepsquared = True
     trainer_cls.__init__ = trainer_init_from_model
 
 
 def patch_trainers() -> None:
-    """SFTTrainer now, DPOTrainer and GRPOTrainer once TRL imports them: GRPOTrainer's module imports bitsandbytes,
+    """SFTTrainer now, the others once TRL imports them: GRPOTrainer's module imports bitsandbytes,
     which initializes CUDA (meepsquared._imports)."""
     import trl
 
@@ -476,9 +504,24 @@ def patch_trainers() -> None:
         module.DPOTrainer._prepare_dataset = _preference.skip_tokenized(module.DPOTrainer._prepare_dataset)
         keep_layout(module, reference=True)
 
+    def patch_kto(module) -> None:
+        trainer_cls = module.KTOTrainer
+        _patch(trainer_cls, module.KTOConfig, "kto", trl_1)
+        trainer_cls._prepare_dataset = _preference.skip_tokenized(trainer_cls._prepare_dataset, _preference.ANSWER_IDS)
+        trainer_cls._compute_kl_logps = _preference.mismatched_as_training(trainer_cls._compute_kl_logps)
+        keep_layout(module, reference=True)
+
+    def patch_orpo(module) -> None:
+        trainer_cls = module.ORPOTrainer
+        trainer_cls.__init__ = _preference.takes_tokenized(trainer_cls.__init__)
+        _patch(trainer_cls, module.ORPOConfig, "orpo", trl_1)
+        trainer_cls.concatenated_forward = _preference.fused_forward(trainer_cls.concatenated_forward)
+
     def keep_layout(module, reference: bool = False) -> None:
         module.disable_gradient_checkpointing = _preference.layout_kept(module.disable_gradient_checkpointing,
                                                                         reference)
 
     _imports.when_imported("trl.trainer.dpo_trainer", patch_dpo)
+    _imports.when_imported("trl.trainer.kto_trainer", patch_kto)
+    _imports.when_imported("trl.experimental.orpo.orpo_trainer", patch_orpo)
     _imports.when_imported("trl.trainer.grpo_trainer", patch_grpo)
