@@ -105,6 +105,11 @@ def pack(base) -> None:
         # A sequence's first token follows none of its own: it is not scored from the sequence before
         row = _vision._with_boundaries({"input_ids": ids[kept][None], "position_ids": places[None],
                                         "labels": labels[kept].masked_fill(places == 0, -100)[None]})
+        # With images (see meepsquared._vision)
+        kwargs.pop("mm_token_type_ids", None)
+        rope = kwargs.pop(_vision.ROPE_POSITIONS, None)
+        if rope is not None:
+            row[_vision.ROPE_POSITIONS] = rope[:, kept][:, None]
         out = padded_forward(*args, **row, **kwargs)
         for name in _FIGURES:
             figures = getattr(out, name)
@@ -489,9 +494,14 @@ def _ids_of(dataset) -> tuple:
 
 def lengths(dataset, max_length: Optional[int]) -> list:
     """The tokens of each sequence of a tokenized dataset, cut to max_length: an answer with its prompt; of pair i,
-    its prompt with the chosen answer and with the rejected one, at 2i and 2i + 1."""
+    its prompt with the chosen answer and with the rejected one, at 2i and 2i + 1. Of data with images, the tokens
+    counted as it was preprocessed, none longer (see meepsquared._vision)."""
     import pyarrow.compute as pc
 
+    from meepsquared import _vision
+
+    if _vision.TOKENS in dataset.column_names:
+        return [n for pair in dataset[_vision.TOKENS] for n in pair]
     table = dataset.with_format("arrow")
     # The pairs as ORPOTrainer tokenizes them hold the prompt in each sequence
     whole = [f"{side}_input_ids" for side in ("chosen", "rejected")]

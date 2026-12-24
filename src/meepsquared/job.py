@@ -239,8 +239,13 @@ def data_format(columns, task: str) -> tuple[str, list]:
             return PROMPTS, columns
         raise ValueError(f"data has the columns {columns}; GRPO takes a 'prompt' column")
     if task in PREFERENCE:
-        if images:
+        if images and task not in _vision.TASKS:
             raise NotImplementedError(f"data has a column of images ({image!r}); {task.upper()} trains on text")
+        if images:
+            if {"prompt", "chosen", "rejected"} <= set(columns):
+                return PREFERENCES, ["prompt", "chosen", "rejected"] + images
+            raise ValueError(f"data has the columns {columns}; with images, {task.upper()} takes 'prompt', 'chosen' "
+                             "and 'rejected'")
         if task == "kto" and {"prompt", "completion", "label"} <= set(columns):
             return MARKED, ["prompt", "completion", "label"]
         if "chosen" in columns and "rejected" in columns:
@@ -319,7 +324,7 @@ class Recipe:
     computed on the tokens routed to each expert (see meepsquared._moe).
     answers_only: the loss on the answers alone (on for conversations and
     prompt and completion pairs; plain text has no answers).
-    vision_layers: SFT on data with images only, LoRA on the attention and MLP
+    vision_layers: SFT and DPO on data with images only, LoRA on the attention and MLP
     of the vision layers too (off: they stay frozen; see meepsquared._vision).
     max_cut_share: SFT, DPO, KTO and ORPO, the largest share of examples whose answer
     tokens max_length may cut; more is refused (unset: reported only).
@@ -1605,13 +1610,13 @@ class TrainingJob:
         return load_dataset(str(data), split=split), f"{data}, split {split}"
 
     def has_images(self) -> bool:
-        """Whether an SFT job's data has a column of images, read from the names of its columns. A JSON file holds
-        none: its columns are text and numbers."""
+        """Whether the data has a column of images, for a task that trains on them, read from the names of its
+        columns. A JSON file holds none: its columns are text and numbers."""
         from datasets import Dataset
 
         from meepsquared import _preprocess, _vision
 
-        if self.task != "sft":
+        if self.task not in _vision.TASKS:
             return False
         if self._with_images is None:
             if self.preprocessed is not None:
@@ -2682,7 +2687,7 @@ class TrainingJob:
             largest = max(trained_shapes, key=lambda s: s.tokens)
             median = _checkpointing.median_batch(trained_shapes)
             inputs_of = _sessions.language_model_inputs
-            if preference:
+            if preference and not images:
                 inputs_of = _preference.inputs_of(_preference.answer_share(prepared), self.task, scored=full)
             if images:
                 # The job's own micro-batches: with images, a batch cannot be made from its lengths alone

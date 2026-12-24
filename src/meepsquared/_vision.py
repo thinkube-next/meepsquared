@@ -42,6 +42,14 @@ its padding-free batches carry no ROPE_POSITIONS. Its processor pads every
 image to the same number of patches, so its tower costs as much for a small
 image as for a large one (see tower_tokens).
 
+DPO's batches hold each prompt twice, before its chosen answer and before its
+rejected one, and TRL gives the model the prompt's images twice too. The tower
+reads them once (see read_once), so an example's images count once in the
+tower's measurements. Without padding, the two answers of each pair are laid
+end to end in the model's forward (meepsquared._preference.pack), and the
+collator hands over the rotary positions of the padded batch
+(WithRopePositions).
+
 A TrainingJob counts the tokens once, as it preprocesses the data, and keeps
 them beside each row (TOKENS, IMAGE_TOKENS); the images themselves are read as
 the training uses them. Its timed steps run on the job's own micro-batches (see
@@ -59,10 +67,12 @@ from collections.abc import Callable
 import torch
 
 IMAGE_COLUMNS = ("image", "images")
+# The tasks that train on images
+TASKS = ("sft", "dpo")
 # What a preprocessing keeps beside each row: its tokens as the model reads it, and those of each of its images
 TOKENS, IMAGE_TOKENS = "_meepsquared_tokens", "_meepsquared_image_tokens"
 _BATCH = 1000
-# The rotary embedding's positions of a padding-free batch, (3, 1, tokens)
+# The rotary embedding's positions of a padding-free batch, (3, 1, tokens), or of a padded one, (3, rows, length)
 ROPE_POSITIONS = "rope_position_ids"
 # What tells the language model's layers where the examples of a padding-free batch start
 BOUNDARIES = ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k", "seq_idx")
@@ -186,9 +196,9 @@ def targets(model, attention: bool, mlp: bool) -> list:
 
 def _joined_positions(module, args, kwargs):
     """A padding-free batch's two kinds of positions as Qwen 3.5 takes them: (4, 1, tokens), the place in the example
-    first."""
+    first. Of a padded batch, which has no position_ids, the model computes them itself."""
     rope = kwargs.pop(ROPE_POSITIONS, None)
-    if rope is not None:
+    if rope is not None and kwargs.get("position_ids") is not None:
         kwargs["position_ids"] = torch.cat([kwargs["position_ids"][None], rope])
     return args, kwargs
 
@@ -209,6 +219,33 @@ def prepare(model) -> None:
             return compute(*args, **kwargs)
 
     holder.get_image_features = computed
+
+
+def read_once(base) -> None:
+    """Make the fused forward of `base`, which DPO calls on the chosen answers with their prompts and then on the
+    rejected ones with the same prompts, compute the features of each prompt's images once for the two."""
+    forward, holder = base.forward, base.base_model
+
+    @functools.wraps(forward)
+    def paired_forward(*args, **kwargs):
+        if not kwargs.get("fused_lm_head"):
+            return forward(*args, **kwargs)
+        compute = holder.get_image_features
+
+        @functools.wraps(compute)
+        def once(*images, **options):
+            # The images' values and what tells their places, each with the second half as the first
+            out = compute(*(value[:len(value) // 2] for value in images), **options)
+            out.pooler_output = tuple(out.pooler_output) * 2
+            return out
+
+        holder.get_image_features = once
+        try:
+            return forward(*args, **kwargs)
+        finally:
+            holder.get_image_features = compute
+
+    base.forward = paired_forward
 
 
 def tower_inputs(model, image_tokens) -> dict:
@@ -302,10 +339,17 @@ def text_hashes(dataset, processor, chat_template=None) -> list:
 
 
 def answers(row: dict) -> bool:
-    """Whether a conversation has an assistant's turn that says something, or a pair a completion."""
+    """Whether a conversation has an assistant's turn that says something, a prompt its completion, or a preference
+    pair both its answers."""
     if "messages" in row:
         return any(message["role"] == "assistant" and message["content"] for message in row["messages"])
+    if "chosen" in row:
+        return all(_says(row[side]) for side in ("chosen", "rejected"))
     return bool(row["completion"])
+
+
+def _says(answer) -> bool:
+    return bool(answer) if isinstance(answer, str) else any(message["content"] for message in answer)
 
 
 def training_template(processor) -> tuple:
@@ -368,7 +412,8 @@ def lengthened(batch: dict, length: int, pad_token_id: int = 0) -> dict:
         return dict(batch)
     fill = {"input_ids": pad_token_id, "labels": -100}
     out = {name: torch.nn.functional.pad(value, (0, more), value=fill.get(name, 0))
-           if torch.is_tensor(value) and value.shape == size else value for name, value in batch.items()}
+           if torch.is_tensor(value) and (value.shape == size or name == ROPE_POSITIONS and "attention_mask" in batch)
+           else value for name, value in batch.items()}
     if "attention_mask" in batch:
         return out
     tail = torch.arange(more)
@@ -376,6 +421,36 @@ def lengthened(batch: dict, length: int, pad_token_id: int = 0) -> dict:
     if ROPE_POSITIONS in batch:
         out[ROPE_POSITIONS] = torch.cat([batch[ROPE_POSITIONS], tail.expand(3, 1, -1)], dim=2)
     return _with_boundaries(out)
+
+
+def filled(batch: dict, tokens: int) -> dict:
+    """A padded batch on the CPU whose padding the model's forward takes out (meepsquared._preference.pack), with
+    `tokens` tokens beside the padding: those it lacks come after its last sequence's answer, and are not scored."""
+    held = batch["attention_mask"].sum(1)
+    more = tokens - int(held.sum())
+    if not more:
+        return dict(batch)
+    start = int(held[-1])
+    out = lengthened(batch, max(batch["input_ids"].shape[1], start + more))
+    out["attention_mask"] = out["attention_mask"].clone()
+    out["attention_mask"][-1, start:start + more] = 1
+    if ROPE_POSITIONS in out:
+        out[ROPE_POSITIONS] = out[ROPE_POSITIONS].clone()
+        out[ROPE_POSITIONS][:, -1, start:start + more] = torch.arange(more)
+    return out
+
+
+class WithRopePositions:
+    """DPO's collator of pairs with images: beside its padded batch, the rotary embedding's positions, for the
+    forward that takes the padding out (meepsquared._preference.pack)."""
+
+    def __init__(self, collator, model):
+        self.collator, self.rope_positions = collator, RopePositions(model)
+
+    def __call__(self, examples) -> dict:
+        batch = dict(self.collator(examples))
+        batch[ROPE_POSITIONS] = self.rope_positions(batch)
+        return batch
 
 
 class EndToEnd:
@@ -422,7 +497,11 @@ class Batch:
         return self.shape.text()
 
     def inputs(self, collator, device) -> dict:
-        batch = lengthened(collator([self.dataset[index] for index in self.indices]), self.shape.length)
+        batch = collator([self.dataset[index] for index in self.indices])
+        if self.shape.lengths is not None and "attention_mask" in batch:
+            batch = filled(batch, self.shape.tokens)
+        else:
+            batch = lengthened(batch, self.shape.length)
         return {name: value.to(device) if torch.is_tensor(value) else value for name, value in batch.items()}
 
 
@@ -436,32 +515,35 @@ def timed_batch(dataset, batches: list, shapes: list, shape, image_tokens, bound
 
 
 def _rendered(row: dict, count: int, processor, chat_template) -> list:
-    """The example's texts as TRL's collator renders and tokenizes them, a prompt apart from its completion, with one
-    placeholder for each of its `count` images."""
+    """The example's texts as TRL's collator renders and tokenizes them, a prompt apart from its completion or from
+    its chosen and its rejected answer, with one placeholder for each of its `count` images."""
     from trl.data_utils import apply_chat_template, prepare_multimodal_messages
 
     images = [None] * count
     if "messages" in row:
         return [processor.apply_chat_template(prepare_multimodal_messages(row["messages"], images=images),
                                               chat_template=chat_template, tokenize=False)]
-    if "prompt" in row and "completion" in row:
-        prompt, completion = row["prompt"], row["completion"]
-        if not isinstance(prompt, str):
-            pair = apply_chat_template({"prompt": prepare_multimodal_messages(prompt, images=images),
-                                        "completion": prepare_multimodal_messages(completion)}, processor)
-            prompt, completion = pair["prompt"], pair["completion"]
-        return [prompt, completion]
-    raise ValueError(f"data with images has the columns {sorted(row)}; it takes conversations ('messages') or prompt "
-                     "and completion pairs ('prompt', 'completion')")
+    for names in (("prompt", "completion"), ("prompt", "chosen", "rejected")):
+        if set(names) <= set(row):
+            texts = {name: row[name] for name in names}
+            if not isinstance(row["prompt"], str):
+                texts = apply_chat_template(
+                    {name: prepare_multimodal_messages(messages, images=images if name == "prompt" else None)
+                     for name, messages in texts.items()}, processor)
+            return [texts[name] for name in names]
+    raise ValueError(f"data with images has the columns {sorted(row)}; it takes conversations ('messages'), prompt "
+                     "and completion pairs ('prompt', 'completion') or preference pairs ('prompt', 'chosen', "
+                     "'rejected')")
 
 
 def example_lengths(dataset, processor, chat_template=None) -> list:
-    """The tokens of every example as the model reads it, its images' tokens counted."""
+    """The tokens of every example as the model reads it, its images' tokens counted (see example_tokens)."""
     return example_tokens(dataset, processor, chat_template)[0]
 
 
 def example_tokens(dataset, processor, chat_template=None) -> tuple:
-    """(lengths, image tokens): the tokens of every example as the model reads it, and those of each of its images."""
+    """(lengths, image tokens): the tokens of every example as the model reads it, and those of each of its images. A
+    preference pair has two lengths, its prompt with the chosen answer and with the rejected one, at 2i and 2i + 1."""
     column = image_column(dataset.column_names)
     stored = decoded(dataset, column, decode=False)
     # An image's placeholder becomes its tokens; Gemma's processor writes two more around them
@@ -476,14 +558,19 @@ def example_tokens(dataset, processor, chat_template=None) -> tuple:
         texts = [_rendered(row, len(held), processor, chat_template) for row, held in zip(rows, images)]
         ids = iter(processor.tokenizer([text for parts in texts for text in parts],
                                        add_special_tokens=False)["input_ids"])
-        lengths.extend(sum(len(next(ids)) for _ in parts) + sum(n - 1 + around for n in held)
-                       for parts, held in zip(texts, of_images))
+        for parts, held in zip(texts, of_images):
+            prompt, *ends = (len(next(ids)) for _ in parts)
+            prompt += sum(n - 1 + around for n in held)
+            lengths.extend(prompt + end for end in ends or [0])
         image_tokens.extend(of_images)
     return lengths, image_tokens
 
 
-def check_lengths(lengths, max_length: int, name: str, setting: str = "max_seq_length") -> None:
-    """Refuse a dataset with an example longer than `max_length` tokens, which `setting` sets."""
+def check_lengths(lengths, max_length: int, name: str, setting: str = "max_seq_length", pairs: bool = False) -> None:
+    """Refuse a dataset with an example longer than `max_length` tokens, which `setting` sets. `pairs`: the lengths are
+    two of each example."""
+    if pairs:
+        lengths = [max(two) for two in zip(lengths[::2], lengths[1::2])]
     longer = [index for index, length in enumerate(lengths) if length > max_length]
     if longer:
         raise ValueError(f"{len(longer)} of the {len(lengths)} examples of the {name} are longer than {max_length} "

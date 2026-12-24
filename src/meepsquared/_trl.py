@@ -55,7 +55,7 @@ is, and its batches padded.
 
 TRL's DPOTrainer has no padding-free batches: it is built with padding_free
 off, and the model computes its padded batches as one row without the padding
-(see meepsquared._preference).
+(see meepsquared._preference), with images too (see meepsquared._vision).
 """
 
 import functools
@@ -166,7 +166,7 @@ def measured_shape(trainer, kind: str, max_length: int, lengths=None) -> tuple:
         return shape, (f"the data's {min(micro, len(flat))} longest answers with their prompts, {shape.text()}: the "
                        "bound, as the trainer orders its batches itself")
     if kind in _preference.PAIRED and isinstance(trainer.train_dataset, Dataset):
-        flat = _preference.lengths(trainer.train_dataset, max_length)
+        flat = lengths if lengths is not None else _preference.lengths(trainer.train_dataset, max_length)
         # Computed without the padding, a batch's own padding to a multiple counts for nothing
         shape = _preference.longest_pairs(flat, micro, bool(args.padding_free),
                                           None if args.padding_free else args.pad_to_multiple_of)
@@ -229,8 +229,9 @@ def _with_images(bound, info, kind: str) -> bool:
     if not info.get("vision"):
         raise ValueError("the training data has images, and the model was loaded without its vision tower; load it "
                          "with MeepVisionModel.from_pretrained")
-    if kind != "sft":
-        raise NotImplementedError(f"meepsquared trains on images with SFTTrainer, not {kind.upper()}Trainer")
+    if kind not in _vision.TASKS:
+        raise NotImplementedError("meepsquared trains on images with SFTTrainer and DPOTrainer, not "
+                                  f"{kind.upper()}Trainer")
     if not isinstance(data, Dataset):
         raise ValueError(f"data with images is a datasets.Dataset, whose examples are measured before the training, "
                          f"not {type(data).__name__}")
@@ -250,20 +251,25 @@ def _check_end_to_end(info, args, bound) -> None:
                          "lays each batch's examples end to end, leave packing out")
 
 
-def _image_lengths(trainer, longest: int) -> tuple:
+def _image_lengths(trainer, kind: str, longest: int) -> tuple:
     """(lengths, image tokens) of the training data's examples (see _vision.example_tokens), once every example,
     evaluation too, is found to fit."""
     from datasets import Dataset
 
     from meepsquared import _vision
 
+    pairs = kind in _preference.PAIRED
+
     def checked(data, name: str) -> tuple:
         if {_vision.TOKENS, _vision.IMAGE_TOKENS} <= set(data.column_names):
             # A TrainingJob's data, counted as it was preprocessed
-            lengths, image_tokens = list(data[_vision.TOKENS]), list(data[_vision.IMAGE_TOKENS])
+            lengths = _preference.lengths(data, None) if pairs else list(data[_vision.TOKENS])
+            image_tokens = list(data[_vision.IMAGE_TOKENS])
         else:
-            lengths, image_tokens = _vision.example_tokens(data, trainer.processing_class, trainer.chat_template)
-        _vision.check_lengths(lengths, longest, name)
+            # Of DPO's pairs, TRL renders the processor's own chat template
+            lengths, image_tokens = _vision.example_tokens(data, trainer.processing_class,
+                                                           None if pairs else trainer.chat_template)
+        _vision.check_lengths(lengths, longest, name, pairs=pairs)
         return lengths, image_tokens
 
     evaluation = trainer.eval_dataset
@@ -324,7 +330,11 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
                 args.max_length = None
             if kind in _preference.TASKS:
                 _preference.check_model(info, args, kind.upper())
-                packed = args.padding_free if "padding_free" in given else info["padding_free"]
+                own_collator = images and bound.arguments.get("data_collator") is not None
+                packed = args.padding_free if "padding_free" in given else info["padding_free"] and not own_collator
+                if packed and own_collator:
+                    raise ValueError("padding_free=True on data with images takes no data_collator: meepsquared adds "
+                                     "the images' positions to the batches of TRL's collator")
                 if packed and not info["padding_free"]:
                     raise ValueError("padding_free=True, and this model cannot train padding-free: "
                                      f"{info.get('padding_free_reason')}")
@@ -332,7 +342,7 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
             if kind == "sft" and "padding_free" not in given:
                 own_collator = images and bound.arguments.get("data_collator") is not None
                 args.padding_free = info["padding_free"] and not own_collator
-            end_to_end = images and args.padding_free
+            end_to_end = images and kind == "sft" and args.padding_free
             if end_to_end:
                 _check_end_to_end(info, args, bound)
             if (kind == "sft" and trl_1 and args.padding_free and not args.packing
@@ -430,6 +440,12 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
                 _preference.add_fused_head(base)
             if packed:
                 _preference.pack(base)
+            if images:
+                from meepsquared import _vision
+
+                _vision.read_once(base)
+                if packed and _vision.family(model).rope_positions:
+                    trainer.data_collator = _vision.WithRopePositions(trainer.data_collator, model)
             if kind == "kto" and trainer.calculate_KL and bound.arguments.get("data_collator") is None:
                 trainer.data_collator = _preference.WithMismatched(trainer.data_collator)
         if cut_to is not None:
@@ -446,7 +462,7 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
         if images:
             from meepsquared import _vision
 
-            lengths, image_tokens = _image_lengths(trainer, longest)
+            lengths, image_tokens = _image_lengths(trainer, kind, longest)
             if not _vision.trains(model):
                 image_tokens = None
             elif int(os.environ.get("WORLD_SIZE", 1)) > 1 and not all(image_tokens):
