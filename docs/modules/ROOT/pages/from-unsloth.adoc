@@ -21,7 +21,7 @@ These calls have Unsloth's shape. They are Meep²'s lower-level calls: a trainin
 * `for_inference(model)` and `for_training(model)`.
 * `model.save_pretrained_merged(directory, tokenizer, save_method)` and `model.push_to_hub_merged(repo_id, tokenizer, save_method, token)`.
 * `train_on_responses_only(trainer, instruction_part, response_part)`.
-* TRL's `SFTTrainer`, `DPOTrainer` and `GRPOTrainer` take their settings from the model, as with Unsloth: padding-free batches, gradient checkpointing.
+* TRL's `SFTTrainer`, `DPOTrainer`, `KTOTrainer`, `ORPOTrainer` and `GRPOTrainer` take their settings from the model, as with Unsloth: padding-free batches, gradient checkpointing.
 
 xref:api.adoc[API] lists their arguments.
 

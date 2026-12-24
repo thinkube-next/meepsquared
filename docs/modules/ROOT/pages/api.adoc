@@ -15,21 +15,21 @@ _Every public name of Meep² and its arguments._
 | Field | Default | Meaning
 
 | `model` | required | A Hugging Face model id, a local folder, or a model loaded with `MeepLanguageModel.from_pretrained` and without adapters. A loaded model also needs `tokenizer`, and `method` must match how it was loaded.
-| `data` | required | A Hugging Face dataset id, a local `.jsonl`, `.json` or `.parquet` file, or a `datasets.Dataset`. SFT takes conversations (`messages`), prompt and completion pairs (`prompt`, `completion`) or plain text (`text`); DPO takes pairs of answers (`chosen`, `rejected`, and `prompt` where they do not hold it); GRPO takes a `prompt` column.
-| `task` | `"sft"` | `"sft"`, `"dpo"` or `"grpo"`.
+| `data` | required | A Hugging Face dataset id, a local `.jsonl`, `.json` or `.parquet` file, or a `datasets.Dataset`. SFT takes conversations (`messages`), prompt and completion pairs (`prompt`, `completion`) or plain text (`text`); DPO and ORPO take pairs of answers (`chosen`, `rejected`, and `prompt` where they do not hold it); KTO takes such pairs, or answers marked one by one (`prompt`, `completion`, `label`); GRPO takes a `prompt` column.
+| `task` | `"sft"` | `"sft"`, `"dpo"`, `"kto"`, `"orpo"` or `"grpo"`.
 | `method` | `"lora"` | `"lora"` (16-bit weights), `"qlora"` (4-bit weights) or `"fp8"` (FP8 frozen weights).
 | `steps`, `epochs` | one epoch | How long. Give one, not both.
 | `rewards` | required for GRPO | Reward functions as TRL takes them, or their names as `module:function` or `file.py:function`.
-| `output` | `<model name>-SFT`, `-DPO` or `-GRPO` | The folder TRL writes checkpoints to.
+| `output` | `<model name>-SFT`, `-DPO`, `-KTO`, `-ORPO` or `-GRPO` | The folder TRL writes checkpoints to.
 | `split` | `"train"` | The split of a Hugging Face dataset.
 | `report_to` | `None` | Where the trainer reports each step's metrics, as Transformers' `report_to` takes it: `"mlflow"`, or a list of names. `None` keeps Transformers' default, `"none"`.
-| `eval_data` | `None` | SFT and DPO: evaluation data, as `data` takes it, or a `datasets.DatasetDict`. Not with `eval_share`.
+| `eval_data` | `None` | SFT, DPO, KTO and ORPO: evaluation data, as `data` takes it, or a `datasets.DatasetDict`. Not with `eval_share`.
 | `eval_split` | `"test"` for a dataset id | The split of `eval_data`; required for a `DatasetDict`, refused for a file or a `datasets.Dataset`.
-| `eval_share` | `None` | SFT and DPO: the share of the training data held out for evaluation, above 0 and at most 0.5, chosen with the trainer's seed before the micro-batches are laid out, never trained on.
+| `eval_share` | `None` | SFT, DPO, KTO and ORPO: the share of the training data held out for evaluation, above 0 and at most 0.5, chosen with the trainer's seed before the micro-batches are laid out, never trained on.
 | `eval_every` | about 10 evaluations over the planned steps | Optimizer steps between evaluations (and one at the last step). Needs `eval_data` or `eval_share`. See xref:training-job.adoc#_evaluation[Evaluation].
-| `timed_steps` | `3` on a GPU, none on the CPU | SFT and DPO: the optimizer steps the plan times, after one to warm up, for its time per step; `0` times none. Set by hand, the steps are timed on the CPU too. See xref:training-job.adoc#_the_length_of_the_training[Training jobs].
+| `timed_steps` | `3` on a GPU, none on the CPU | SFT, DPO, KTO and ORPO: the optimizer steps the plan times, after one to warm up, for its time per step; `0` times none. Set by hand, the steps are timed on the CPU too. See xref:training-job.adoc#_the_length_of_the_training[Training jobs].
 | `tokenizer` | `None` | The tokenizer, when `model` is a loaded model.
-| `preprocessed` | `None` | SFT and DPO: the folder of the data preprocessed by `job.preprocess(cache_dir)`, read memory-mapped after the check that it was made from this job's inputs. Without it, the plan preprocesses the data first, into `<output>/preprocessed/`; a launch of several processes (`torchrun`) needs it. See xref:training-job.adoc#_preprocessing[Preprocessing].
+| `preprocessed` | `None` | SFT, DPO, KTO and ORPO: the folder of the data preprocessed by `job.preprocess(cache_dir)`, read memory-mapped after the check that it was made from this job's inputs. Without it, the plan preprocesses the data first, into `<output>/preprocessed/`; a launch of several processes (`torchrun`) needs it. See xref:training-job.adoc#_preprocessing[Preprocessing].
 | `recipe` | `Recipe()` | The training choices; see <<_recipe>>.
 | `overrides` | `Overrides()` | The hardware choices; see <<_overrides>>.
 |===
@@ -40,8 +40,8 @@ _Every public name of Meep² and its arguments._
 
 | `job.plan()` | Loads the model, adds LoRA, measures the memory and builds TRL's trainer; returns the <<_plan>>. Nothing is trained. A second call returns the same plan.
 | `job.train(resume=False, stop_file=None, status_file=None, stop_on_sigterm=False)` | Prints the plan (unless `MEEPSQUARED_QUIET=1`), trains, and returns the <<_result>>. A job trains once; make a new job to train again. `resume=True` continues from the latest checkpoint in the output folder; `stop_file`: when the file exists at the end of an optimizer step, the training saves a checkpoint and stops; `stop_on_sigterm`: a SIGTERM does the same; `status_file`: the training's state as JSON, written as it goes. Without `resume`, an output folder holding checkpoints is refused. See xref:training-job.adoc#_stopping_and_resuming[Stopping and resuming].
-| `job.trainer()` | TRL's `SFTTrainer`, `DPOTrainer` or `GRPOTrainer`, set up as `train()` runs it, not trained. A change you make to it, such as `train_on_responses_only`, is kept when `job.train()` runs.
-| `job.preprocess(cache_dir, cores=None, say=print)` | SFT and DPO: the data tokenized, checked and cut into `<cache_dir>/<key>/`, found there when made before from the same inputs. Returns the outcome: `folder`, `key`, `found`, `report` (`to_dict()` gives them as data). See xref:training-job.adoc#_preprocessing[Preprocessing].
+| `job.trainer()` | TRL's trainer for the task (`SFTTrainer`, `DPOTrainer`, `KTOTrainer`, `ORPOTrainer` or `GRPOTrainer`), set up as `train()` runs it, not trained. A change you make to it, such as `train_on_responses_only`, is kept when `job.train()` runs.
+| `job.preprocess(cache_dir, cores=None, say=print)` | SFT, DPO, KTO and ORPO: the data tokenized, checked and cut into `<cache_dir>/<key>/`, found there when made before from the same inputs. Returns the outcome: `folder`, `key`, `found`, `report` (`to_dict()` gives them as data). See xref:training-job.adoc#_preprocessing[Preprocessing].
 | `job.to_dict()`, `TrainingJob.from_dict(data)` | The job as plain data. A loaded model, a `datasets.Dataset`, a tokenizer and a reward function without an importable name cannot be written as data.
 | `job.to_yaml()`, `TrainingJob.from_yaml(path)` | The same as YAML.
 |===
@@ -75,24 +75,25 @@ What a training job does not do: FSDP2 and a model spread over several GPUs (und
 | `alpha` | the rank | LoRA's alpha; the update is scaled by alpha / rank.
 | `dropout` | `0` | LoRA's dropout.
 | `targets` | the seven projections | The module names LoRA adapts: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`.
-| `learning_rate` | `1e-4`, `5e-5` from 30B parameters; for DPO, `5e-6`; with a token budget, these at 8 x 1024 tokens per update, times the square root of the budget's ratio to it | The peak learning rate. Taken as given, not scaled.
+| `learning_rate` | `1e-4`, `5e-5` from 30B parameters; for DPO and KTO, `5e-6`; for ORPO, `8e-6`; with a token budget, these at 8 x 1024 tokens per update, times the square root of the budget's ratio to it | The peak learning rate. Taken as given, not scaled.
 | `schedule` | `"constant"` | `"constant"` after a warm-up, or `"cosine"`: decay to a tenth of the rate over the planned steps.
 | `warmup_steps` | 100, or 5% of the planned steps when fewer | The steps of the warm-up.
-| `effective_batch` | `8`, `16` above 13B parameters | Examples per update of the weights; for DPO, pairs, and for GRPO, completions.
+| `effective_batch` | `8`, `16` above 13B parameters; for KTO, `16` | Examples per update of the weights; for DPO and ORPO, pairs, and for GRPO, completions.
 | `tokens_per_update` | off | SFT only: the batch as tokens per update instead; each update takes as many conversations as fit. `"auto"`: the largest budget that fits one forward pass, up to 32 x 1024 tokens; a number: that budget. Not with `effective_batch`. An option until the measurement round decides; see xref:training-job.adoc#_the_batch_in_tokens[Training jobs].
 | `optimizer` | `"adamw_8bit"` | A Transformers optimizer name.
-| `max_length` | `1024` | Tokens per example; for DPO, the prompt with one of its answers; for GRPO, the prompt and the completion.
+| `max_length` | `1024` | Tokens per example; for DPO, KTO and ORPO, the prompt with one answer; for GRPO, the prompt and the completion.
 | `max_grad_norm` | `1.0`, TRL's config's default | The largest gradient norm; a larger gradient is scaled down to it.
 | `weight_decay` | `0.0`, TRL's config's default | The optimizer's weight decay.
 | `experts` | `False` | `True`: LoRA on every expert stack of a mixture of experts too, computed on the tokens routed to each expert. Takes no `dropout`; refused for a model without expert stacks. See xref:mixture-of-experts.adoc[Mixture of experts].
 | `answers_only` | on for conversations and prompt and completion pairs | SFT only: the loss on the answers alone, by TRL's assistant-only or completion-only loss, or by `train_on_responses_only` with markers read from the chat template. `True` on plain text is refused. See xref:training-job.adoc#_the_loss_on_the_answers[Training jobs].
 | `vision_layers` | `False` | SFT on data with images only. `True`: LoRA on the attention and the MLP of the vision layers too. See xref:images.adoc[Images].
-| `beta` | `0.1`, TRL's default | DPO only: how close the model stays to the one it started from; higher is closer. See xref:dpo.adoc[DPO].
+| `beta` | `0.1`, TRL's default | DPO and KTO: how close the model stays to the one it started from; higher is closer. ORPO: the weight of preferring the chosen answer. See xref:dpo.adoc[DPO], xref:kto.adoc[KTO] and xref:orpo.adoc[ORPO].
+| `desirable_weight`, `undesirable_weight` | `1`, and more for the rarer kind of answer | KTO only: the weights of the loss of the two kinds of answers. See xref:kto.adoc#_the_settings[KTO].
 | `generations` | TRL's default | GRPO only: completions per prompt (TRL's `num_generations`).
 | `max_completion_length` | TRL's default | GRPO only: tokens per completion; less than `max_length`.
 | `temperature`, `top_p`, `top_k` | TRL's defaults | GRPO only: the sampling of the completions; `top_k=0` sets no limit.
 | `chat_template_kwargs` | TRL's default | GRPO only: arguments for the chat template, such as `{"enable_thinking": False}`.
-| `max_cut_share` | unset: reported only | SFT and DPO: the largest share of examples whose answer tokens `max_length` may cut; a larger share is refused. See xref:training-job.adoc#_data_checks[Data checks].
+| `max_cut_share` | unset: reported only | SFT, DPO, KTO and ORPO: the largest share of examples whose answer tokens `max_length` may cut; a larger share is refused. See xref:training-job.adoc#_data_checks[Data checks].
 | `source_weights` | every row weighs 1 | SFT only: a weight above 0 for the loss of the rows of each origin kind (`"real"`, `"synthetic"`) of the data's `_origin` column, such as `{"synthetic": 0.5}`. Each micro-batch holds rows of one kind, and its loss is multiplied by the kind's weight. Needs an `_origin` column.
 |===
 
