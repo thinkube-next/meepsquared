@@ -156,7 +156,7 @@ def _train(args) -> int:
     else:
         loss = f"{result.final_loss:.4f}" if result.final_loss is not None else "none logged"
         print(f"meepsquared: trained {result.steps} steps in {result.seconds:.0f} s, final loss {loss}; "
-              f"adapter saved in {result.output}" + (f", merged model in {args.merged}" if args.merged else ""),
+              f"{'model' if job.method == 'full' else 'adapter'} saved in {result.output}" + (f", merged model in {args.merged}" if args.merged else ""),
               flush=True)
     return PAUSED if result.paused else 0
 

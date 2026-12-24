@@ -11,7 +11,7 @@
     result.save("out")    # the adapter; merged=True for a 16-bit model
 
 A job names the model, the data, the task ("sft", "dpo", "kto", "orpo" or "grpo") and the method
-("lora", "qlora", "fp8" or "nvfp4"). Everything else is decided when the job is
+("lora", "qlora", "fp8", "nvfp4", or "full" for every weight). Everything else is decided when the job is
 planned: the model is loaded with MeepLanguageModel.from_pretrained, LoRA is
 added with get_peft_model, the memory is measured on the real batch shape, and
 TRL's trainer is built as train() runs it. A Recipe sets the training choices
@@ -42,9 +42,12 @@ TASKS = ("sft", "dpo", "kto", "orpo", "grpo", "tagging", "choice")
 LAID_OUT = ("sft", "dpo", "kto", "orpo")
 # The tasks that learn from preferences (see meepsquared._preference)
 PREFERENCE = ("dpo", "kto", "orpo")
-METHODS = ("lora", "qlora", "fp8", "nvfp4", "bottleneck")
+METHODS = ("lora", "qlora", "fp8", "nvfp4", "full", "bottleneck")
 METHOD_NAMES = {"lora": "LoRA", "qlora": "QLoRA", "fp8": "LoRA on FP8 weights", "nvfp4": "LoRA on NVFP4 weights",
-                "bottleneck": "bottleneck adapters"}
+                "full": "full fine-tuning", "bottleneck": "bottleneck adapters"}
+# The Recipe and Overrides fields that set adapters, which full fine-tuning has none of
+ADAPTER_RECIPE = ("rank", "alpha", "dropout", "targets", "experts", "vision_layers")
+ADAPTER_OVERRIDES = ("fused_lora", "milestone_engine")
 # The methods of a tagging job (see meepsquared._tagging_job)
 TAGGING_METHODS = ("lora", "bottleneck")
 SCHEDULES = ("constant", "cosine", "linear", "ramped_linear")
@@ -73,6 +76,10 @@ FROM_30B = 30e9
 # budget scales them (scaled_learning_rate)
 LEARNING_RATE = 1e-4
 LEARNING_RATE_FROM_30B = 5e-5
+# Full fine-tuning's rate and batch
+FULL_LEARNING_RATE = 2e-5
+FULL_LR_SOURCE = "full fine-tuning: TRL's SFTConfig default, for its default batch of 8"
+FULL_BATCH_SOURCE = "TRL's default batch, which the learning rate goes with"
 # The batch the stated learning rates and the benchmarks were measured at: 8 conversations of up to 1024 tokens
 REFERENCE_TOKENS = 8 * 1024
 # A token budget is off by default until the measurement round decides on it
@@ -141,13 +148,16 @@ BY_EXAMPLES = "batched by examples; Recipe(tokens_per_update='auto') batches by 
 RATE_RULE = "Adam's rule: the rate grows with the square root of the batch"
 
 
-def size_defaults(parameters: int) -> dict:
+def size_defaults(parameters: int, full: bool = False) -> dict:
     """The learning rate and the effective batch auto mode takes for a model of this many parameters, with why.
 
     With a token budget, the learning rate holds at REFERENCE_TOKENS per update
     and scaled_learning_rate scales it; the effective batch is for a batch
-    counted in examples, auto mode's.
+    counted in examples, auto mode's. `full`: every weight trains, by any size.
     """
+    if full:
+        return {"learning_rate": (FULL_LEARNING_RATE, FULL_LR_SOURCE),
+                "effective_batch": (EFFECTIVE_BATCH, FULL_BATCH_SOURCE)}
     size = f"{parameters / 1e9:.1f}B parameters"
     if parameters >= FROM_30B:
         rate = (LEARNING_RATE_FROM_30B, f"{size}, from 30B: {LR_SOURCE_30B}")
@@ -668,7 +678,8 @@ class Plan:
 
 @dataclass
 class Result:
-    """What a training did. save() writes the trained adapter, or the model with it merged in.
+    """What a training did. save() writes the trained adapter, or the model with it merged in, or with full
+    fine-tuning the model.
 
     peak_memory_bytes is what PyTorch allocated at most on the GPU during
     training; None when the model trained on the CPU, where it is not measured.
@@ -694,7 +705,8 @@ class Result:
     _tokenizer: Any = field(default=None, repr=False, compare=False)
 
     def save(self, path, merged: bool = False) -> None:
-        """The adapter alone, or with merged=True the base model with the adapter merged into 16-bit weights."""
+        """The adapter alone, or with merged=True the base model with the adapter merged into 16-bit weights; with
+        full fine-tuning, which has no adapter, the 16-bit model either way."""
         from meepsquared import _choice, _save, _tagging
 
         choice = getattr(self._model, "_meepsquared", {}).get("choice")
@@ -717,7 +729,8 @@ class Result:
             if self._tokenizer is not None:
                 self._tokenizer.save_pretrained(path)
             return
-        _save.save(self._model, path, tokenizer=self._tokenizer, save_method="merged_16bit" if merged else "lora")
+        _save.save(self._model, path, tokenizer=self._tokenizer,
+                   save_method="merged_16bit" if merged else _save.trained_method(self._model))
 
     def to_dict(self) -> dict:
         return {"steps": self.steps, "seconds": self.seconds, "final_loss": self.final_loss,
@@ -832,7 +845,8 @@ class TrainingJob:
         it; for KTO, such pairs, or a "prompt", its "completion" and a
         "label", true for a desirable answer; for GRPO, prompts.
     task: "sft", "dpo", "kto", "orpo" or "grpo". method: "lora", "qlora"
-        (4-bit weights), "fp8" or "nvfp4" (Blackwell's FP4).
+        (4-bit weights), "fp8" or "nvfp4" (Blackwell's FP4); "full" trains
+        every weight and no adapter, for SFT and ORPO (see meepsquared._full).
         None (in YAML also "auto") is auto mode's: for these tasks, LoRA where
         it fits the memory, else QLoRA (see meepsquared._fit); "lora" for the
         other tasks.
@@ -959,6 +973,8 @@ class TrainingJob:
                 raise ValueError("milestone_weights is a choice setting")
             if self.gpus is not None:
                 raise ValueError("gpus is a choice setting; an SFT job runs on the GPUs of its launch (torchrun)")
+        if self.method == "full":
+            self._check_full()
         if self.task == "choice":
             self._check_choice()
         if self.task == "tagging":
@@ -1065,6 +1081,22 @@ class TrainingJob:
                 isinstance(self.report_to, str)
                 or (isinstance(self.report_to, (list, tuple)) and all(isinstance(r, str) for r in self.report_to))):
             raise ValueError(f"report_to must be a name such as 'mlflow', or a list of names, not {self.report_to!r}")
+
+    def _check_full(self) -> None:
+        """What full fine-tuning refuses."""
+        from meepsquared import _full
+
+        if self.task not in _full.TASKS:
+            raise NotImplementedError(f"method='full' trains the tasks {' and '.join(map(repr, _full.TASKS))}, not "
+                                      f"{self.task!r}")
+        for name in ADAPTER_RECIPE:
+            if getattr(self.recipe, name) is not None:
+                raise ValueError(f"recipe.{name} sets the adapters, and method='full' trains every weight without them")
+        for name in ADAPTER_OVERRIDES:
+            if getattr(self.overrides, name) is not None:
+                raise ValueError(f"overrides.{name} is for adapters, and method='full' has none")
+        if self.recipe.optimizer is not None:
+            _full.check_optimizer(self.recipe.optimizer)
 
     def _check_preference(self) -> None:
         """What a DPO, KTO or ORPO job refuses."""
@@ -1604,7 +1636,7 @@ class TrainingJob:
         if self.milestone_eval is not None:
             raise NotImplementedError("milestone_eval answers questions of text, and the data has images; give "
                                       "milestones without it, or eval_data")
-        if self.method in ("fp8", "nvfp4"):
+        if self.method in ("fp8", "nvfp4", "full"):
             raise NotImplementedError(f"method={self.method!r}: data with images trains with 'lora' or 'qlora'")
 
     def _load(self, max_length: int):
@@ -1635,7 +1667,8 @@ class TrainingJob:
             fp8 = bool(model._meepsquared.get("fp8", False))
             nvfp4 = bool(model._meepsquared.get("nvfp4", False))
             loaded_as = "qlora" if four_bit else "fp8" if fp8 else "nvfp4" if nvfp4 else "lora"
-            if self.method is not None and loaded_as != self.method:
+            # Full fine-tuning trains the 16-bit weights LoRA trains on
+            if self.method is not None and loaded_as != ("lora" if self.method == "full" else self.method):
                 raise ValueError(f"method={self.method!r}, and the model was loaded for {loaded_as!r}")
             model.max_seq_length = max_length
             loading = [Decision("loading", "loading", "given", "the model as given, loaded by the caller"),
@@ -1834,7 +1867,7 @@ class TrainingJob:
         trainer_cls, config_cls = _trl_classes(self.task)
         # The preference trainers take tokenized answers as they are (see meepsquared._preference)
         as_it_is = {} if preference else {"dataset_kwargs": {"skip_prepare_dataset": True}}
-        base = peft_model.get_base_model()
+        base = peft_model.get_base_model() if hasattr(peft_model, "get_base_model") else peft_model
         forward = base.__dict__.get("forward")
         was = peft_model._meepsquared_gradient_checkpointing, peft_model._meepsquared_compile_layers
         peft_model._meepsquared_gradient_checkpointing = len(_checkpointing.layers(peft_model))
@@ -1926,7 +1959,7 @@ class TrainingJob:
 
         from trl import GRPOConfig
 
-        from meepsquared import (_allocator, _batches, _checkpointing, _compile, _data_checks, _fused, _liger,
+        from meepsquared import (_allocator, _batches, _checkpointing, _compile, _data_checks, _full, _fused, _liger,
                                  _milestones, _moe, _mps, _preference, _preprocess, _selective, _sessions,
                                  _unified_memory, _vision, chat_templates)
         from meepsquared.models import (DEFAULT_TARGETS, MeepLanguageModel, MeepVisionModel, _fused_wanted,
@@ -1940,6 +1973,7 @@ class TrainingJob:
         first = {d["name"]: d for d in self._first["decisions"]} if self._first is not None else None
         fit = self._fitting()
         method = fit.method
+        full = method == "full"
         fit_decisions = self._fit_decisions(fit)
         dataset = source = eval_source = None
         if self.task in LAID_OUT:
@@ -1968,7 +2002,10 @@ class TrainingJob:
         device = next(model.parameters()).device
         weights = {"lora": f"{dtype_name}", "qlora": f"4-bit NF4, computing in {dtype_name}",
                    "fp8": f"FP8 e4m3, computing in {dtype_name}",
-                   "nvfp4": f"NVFP4 weights and inputs (Transformer Engine), computing in {dtype_name}"}[method]
+                   "nvfp4": f"NVFP4 weights and inputs (Transformer Engine), computing in {dtype_name}",
+                   "full": f"{dtype_name}, every one trained"
+                           + ("; the optimizer keeps the rest of each one's float32 value"
+                              if base_dtype == torch.bfloat16 else "")}[method]
         decisions.append(Decision("weights", "weights", method, weights, f"method {method}"
                                   + (f"; {dtype_name}: {_mps.DTYPE_REASON}"
                                      if device.type == "mps" and base_dtype == torch.float16 else "")))
@@ -1976,18 +2013,19 @@ class TrainingJob:
         # Counted before LoRA; a 4-bit weight packs two parameters in a byte, and its quant_state has its shape
         parameters = sum(p.quant_state.shape.numel() if getattr(p, "quant_state", None) is not None else p.numel()
                          for p in model.parameters())
-        by_size = size_defaults(parameters)
+        by_size = size_defaults(parameters, full)
 
         # LoRA
         rank = recipe.rank if recipe.rank is not None else RANK
         alpha = recipe.alpha if recipe.alpha is not None else rank
         dropout = recipe.dropout if recipe.dropout is not None else 0.0
         targets = recipe.targets if recipe.targets is not None else DEFAULT_TARGETS
-        decisions.append(_decide("rank", "LoRA rank", recipe.rank, RANK, str, "meepsquared's default"))
-        decisions.append(_decide("alpha", "LoRA alpha", recipe.alpha, rank, str, "alpha = rank, a scaling of 1"))
-        decisions.append(_decide("dropout", "LoRA dropout", recipe.dropout, 0.0, str, "get_peft_model's default"))
-        decisions.append(_decide("targets", "targets", recipe.targets, DEFAULT_TARGETS, ", ".join,
-                                 "the attention and MLP projections"))
+        if not full:
+            decisions.append(_decide("rank", "LoRA rank", recipe.rank, RANK, str, "meepsquared's default"))
+            decisions.append(_decide("alpha", "LoRA alpha", recipe.alpha, rank, str, "alpha = rank, a scaling of 1"))
+            decisions.append(_decide("dropout", "LoRA dropout", recipe.dropout, 0.0, str, "get_peft_model's default"))
+            decisions.append(_decide("targets", "targets", recipe.targets, DEFAULT_TARGETS, ", ".join,
+                                     "the attention and MLP projections"))
 
         # LoRA on the vision layers, for data with images
         if images:
@@ -2009,10 +2047,12 @@ class TrainingJob:
                         "to each")
             return "frozen" if expert_stacks else "none, not a mixture of experts"
 
-        decisions.append(_decide("experts", "experts", recipe.experts, False, experts_text,
-                                 "LoRA on the modules in targets; Recipe(experts=True) adds every expert"
-                                 if expert_stacks else "",
-                                 f"meepsquared's routed LoRA; {_moe.kernel_text(device)}" if recipe.experts else ""))
+        if not full:
+            decisions.append(_decide("experts", "experts", recipe.experts, False, experts_text,
+                                     "LoRA on the modules in targets; Recipe(experts=True) adds every expert"
+                                     if expert_stacks else "",
+                                     f"meepsquared's routed LoRA; {_moe.kernel_text(device)}" if recipe.experts
+                                     else ""))
 
         # The kernels auto mode would choose, before get_peft_model decides them
         fused_auto, fused_why = _fused_wanted(model)
@@ -2022,15 +2062,20 @@ class TrainingJob:
             compile_auto, compile_why = False, f"Apple's GPU (MPS): torch.compile's kernels are {_mps.TRITON_REASON}"
         elif device.type != "cuda":
             compile_auto, compile_why = False, "the model is not on a CUDA GPU"
-        peft_model = (MeepVisionModel if images else MeepLanguageModel).get_peft_model(
-            model, r=rank, lora_alpha=alpha, lora_dropout=dropout, target_modules=targets,
-            use_gradient_checkpointing="auto",
-            fused_lora=overrides.fused_lora if overrides.fused_lora is not None else "auto",
-            compile_layers=overrides.compile_layers if overrides.compile_layers is not None else "auto",
-            **expert_targets, **({"finetune_vision_layers": True} if recipe.vision_layers else {}))
+        if full:
+            peft_model = MeepLanguageModel.for_full_finetuning(
+                model, compile_layers=overrides.compile_layers if overrides.compile_layers is not None else "auto")
+        else:
+            peft_model = (MeepVisionModel if images else MeepLanguageModel).get_peft_model(
+                model, r=rank, lora_alpha=alpha, lora_dropout=dropout, target_modules=targets,
+                use_gradient_checkpointing="auto",
+                fused_lora=overrides.fused_lora if overrides.fused_lora is not None else "auto",
+                compile_layers=overrides.compile_layers if overrides.compile_layers is not None else "auto",
+                **expert_targets, **({"finetune_vision_layers": True} if recipe.vision_layers else {}))
         block_count = len(_vision.blocks(peft_model)) if recipe.vision_layers else 0
-        decisions.append(_decide("fused_lora", "fused LoRA", overrides.fused_lora, fused_auto, _on_off,
-                                 fused_why or "the model's MLP has a fused kernel"))
+        if not full:
+            decisions.append(_decide("fused_lora", "fused LoRA", overrides.fused_lora, fused_auto, _on_off,
+                                     fused_why or "the model's MLP has a fused kernel"))
         decisions.append(_decide("compile_layers", "compile", overrides.compile_layers, compile_auto,
                                  lambda on: "layers compiled" if on else "layers not compiled", compile_why))
         engine = model._meepsquared.get("engine")
@@ -2069,6 +2114,8 @@ class TrainingJob:
                                          else (OPTIMIZER, "8-bit AdamW: a quarter of AdamW's state memory"))
         optimizer_name = recipe.optimizer if recipe.optimizer is not None else optimizer_auto
         trained_bytes = _checkpointing.trainable_bytes(peft_model, optimizer_name)
+        if full:
+            _full.check_optimizer(optimizer_name)
         trained_count = sum(p.numel() for p in peft_model.parameters() if p.requires_grad)
 
         # The batch. By default it counts examples (GRPO: completions, as TRL's batches do). With
@@ -2698,7 +2745,7 @@ class TrainingJob:
                 raise ValueError("milestones run on one process, and this training runs on several")
             milestone_at = _milestones.steps(planned, self.milestones, self.milestone_growth)
             each = None
-            what = f"the adapter saved apart in {output}/{_milestones.FOLDER}/step-<N>"
+            what = f"the {'model' if full else 'adapter'} saved apart in {output}/{_milestones.FOLDER}/step-<N>"
             why = _milestones.spacing_text(planned, self.milestones, self.milestone_growth)
             if self.milestone_eval is not None:
                 milestone_rows = _milestones.rows(self.milestone_eval)

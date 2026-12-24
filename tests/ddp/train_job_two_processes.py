@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Run by test_ddp.py under torchrun with 2 CPU processes: a TrainingJob of four steps over two epochs.
-# With TASK=dpo, kto or orpo it trains pairs of answers. Each process records the batches it trains, and prints
-# whether they are its share of the micro-batches meepsquared laid out, as Accelerate gives them.
+# With TASK=dpo, kto or orpo it trains pairs of answers, with METHOD=full every weight, held in bfloat16.
+# Each process records the batches it trains, and prints whether they are its share of the micro-batches
+# meepsquared laid out, as Accelerate gives them.
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,9 @@ torch.manual_seed(0)
 model = LlamaForCausalLM(LlamaConfig(vocab_size=len(words), hidden_size=32, intermediate_size=64, num_hidden_layers=2,
                                      num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=64))
 model._meepsquared = {"padding_free": True, "liger": False}
+method = os.environ.get("METHOD", "lora")
+if method == "full":
+    model.to(torch.bfloat16)
 data = Dataset.from_dict({"text": ["the hare runs fast", "and the sloth sleeps", "the sloth runs", "the hare sleeps",
                                    "the hare", "the sloth runs fast"]})
 task = os.environ.get("TASK", "sft")
@@ -37,8 +41,8 @@ if task != "sft":
 # 4 examples per update, 2 on each process, one per micro-batch: 3 micro-batches an epoch on each
 # process, 2 updates an epoch; 4 steps take two epochs. KTO trains the 6 pairs as 12 answers, 2 per micro-batch
 micro = 2 if task == "kto" else 1
-job = m2.TrainingJob(model=model, tokenizer=tokenizer, data=data, task=task, steps=4, output=os.environ["OUT"],
-                     preprocessed=os.environ.get("PREPROCESSED"),
+job = m2.TrainingJob(model=model, tokenizer=tokenizer, data=data, task=task, method=method, steps=4,
+                     output=os.environ["OUT"], preprocessed=os.environ.get("PREPROCESSED"),
                      recipe=m2.Recipe(effective_batch=4 * micro, optimizer="adamw_torch"),
                      overrides=m2.Overrides(micro_batch=micro, checkpointed_layers=0))
 if os.environ.get("PREPROCESS_ONLY"):

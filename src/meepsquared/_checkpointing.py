@@ -383,6 +383,7 @@ def measure_head(model, shape: Shape, float_outputs: bool = False) -> int:
     hidden = torch.zeros(shape.rows, shape.length, head.in_features, dtype=head.weight.dtype, device=device,
                          requires_grad=True)
     labels = torch.zeros(shape.rows, shape.length, dtype=torch.long, device=device)
+    gradient = head.weight.grad
     gc.collect()
     synchronize(device)
     before = allocated(device)
@@ -398,6 +399,8 @@ def measure_head(model, shape: Shape, float_outputs: bool = False) -> int:
         synchronize(device)
     peak = (sampled.bytes if device.type == "mps" else torch.cuda.max_memory_allocated(device) if device.type == "cuda"
             else allocated(device))
+    # An output layer that trains (full fine-tuning) got a gradient of this batch
+    head.weight.grad = gradient
     del logits, kept, loss, hidden, labels
     empty_cache()
     return max(0, peak - before)
@@ -696,7 +699,11 @@ def optimizer_state_bytes(optimizer: str) -> int:
 def trainable_bytes(model, optimizer: str) -> int:
     """What the trainable parameters add to a step beyond the activations: their gradients, in their own dtype, and
     the optimizer's state for them."""
+    from meepsquared import _full
+
     per_state = optimizer_state_bytes(optimizer)
+    if _full.is_full(model):
+        return _full.trainable_bytes(model, per_state)
     return sum(p.numel() * (p.element_size() + per_state) for p in model.parameters() if p.requires_grad)
 
 

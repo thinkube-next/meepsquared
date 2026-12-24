@@ -12,6 +12,8 @@ an FP8 stack dequantized with its per-expert scale. The model is written
 tensor by tensor into safetensors shards of at most MAX_SHARD_BYTES, so the
 save needs the memory of one shard, not of the whole model. The model in
 memory is not changed: training or generation can go on after the save.
+A model whose every weight trained (meepsquared._full) is written the same way,
+with nothing to merge.
 
 An adapter save takes the adapter's parameters from the model's parameters,
 never from its state dict: the state dict reads every frozen weight too, and
@@ -35,6 +37,18 @@ import torch
 SAVE_METHODS = ("lora", "merged_16bit")
 MAX_SHARD_BYTES = 5 * 2**30  # Transformers' shard size
 _INDEX = "model.safetensors.index.json"
+
+
+def _base(model):
+    """The Transformers model under the adapters, or the model itself without any."""
+    return model.get_base_model() if hasattr(model, "get_base_model") else model
+
+
+def trained_method(model) -> str:
+    """The save_method that writes what was trained and no more: the adapter, or with full fine-tuning the model."""
+    from meepsquared import _full
+
+    return "merged_16bit" if _full.is_full(model) else "lora"
 
 
 def _dequantized(layer) -> Optional[torch.Tensor]:
@@ -126,7 +140,7 @@ def merged_tensors(peft_model) -> Iterator[tuple[str, torch.Tensor]]:
 
     from meepsquared import _nf4_experts
 
-    base = peft_model.get_base_model()
+    base = _base(peft_model)
     dtype = base.get_input_embeddings().weight.dtype
     done = []  # modules whose parameters are written as a whole: a LoRA layer, a 4-bit layer, wrapped experts
     seen = set()
@@ -237,6 +251,9 @@ def save(peft_model, save_directory, tokenizer=None, save_method: str = "merged_
     if save_method not in SAVE_METHODS:
         raise ValueError(f"save_method must be one of {SAVE_METHODS}, not {save_method!r}; "
                          "a 4-bit merged save would lose precision and is not offered")
+    if save_method == "lora" and trained_method(peft_model) != "lora":
+        raise ValueError("save_method='lora' writes the adapter, and full fine-tuning has none; save_method="
+                         "'merged_16bit' writes the model")
     sharded = _sharded(peft_model)
     if sharded and save_method != "lora":
         raise ValueError("a merged save needs the whole model in one process, and this one is sharded across processes "
@@ -252,7 +269,7 @@ def save(peft_model, save_directory, tokenizer=None, save_method: str = "merged_
     else:
         if kwargs:
             raise TypeError(f"a merged save takes no further arguments; got {sorted(kwargs)}")
-        base = peft_model.get_base_model()
+        base = _base(peft_model)
         config = copy.deepcopy(base.config)
         if hasattr(config, "quantization_config"):
             del config.quantization_config
