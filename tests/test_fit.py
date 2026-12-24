@@ -84,7 +84,7 @@ def test_shape_of_a_meta_model(tiny_model):
 def test_auto_in_yaml_is_auto_mode():
     assert TrainingJob(model="m", data="d", method="auto").method is None
     with pytest.raises(ValueError, match="'auto'"):
-        TrainingJob(model="m", data="d", method="full")
+        TrainingJob(model="m", data="d", method="prefix")
 
 
 def test_meminfo_reads_bytes():

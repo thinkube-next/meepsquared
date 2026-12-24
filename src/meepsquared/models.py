@@ -13,8 +13,8 @@ from typing import Any, Optional
 
 import torch
 
-from meepsquared import (_banner, _checkpointing, _compile, _fp8, _fused, _linear_attention, _liger, _moe, _mps,
-                    _nf4_experts, _nvfp4, _save, _selective, _shared_vllm, _split, _unified_memory, _varlen,
+from meepsquared import (_banner, _checkpointing, _compile, _fp8, _full, _fused, _linear_attention, _liger, _moe,
+                    _mps, _nf4_experts, _nvfp4, _save, _selective, _shared_vllm, _split, _unified_memory, _varlen,
                     _vision)
 
 DEFAULT_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
@@ -311,9 +311,14 @@ class MeepLanguageModel:
         shared_vllm: Optional[dict] = None,
         experts_4bit: bool = True,
         vision: bool = False,
+        full_finetuning: bool = False,
         **kwargs,
     ):
         """The model and its tokenizer, ready for get_peft_model.
+
+        full_finetuning: every weight trains, and get_peft_model is not called
+            (see for_full_finetuning, whose defaults it takes, and meepsquared._full).
+            Not with load_in_4bit, load_in_fp8, load_in_nvfp4, vision or shared_vllm.
 
         vision: the model with its vision tower, and its processor in place of
             the tokenizer, to train on images with the tower frozen (see
@@ -390,6 +395,9 @@ class MeepLanguageModel:
         if vision and (load_in_fp8 or load_in_nvfp4 or shared_vllm is not None):
             raise NotImplementedError("vision=True trains 16-bit or 4-bit weights: images are not tested with "
                                       "load_in_fp8, load_in_nvfp4 or shared_vllm")
+        if full_finetuning and (load_in_4bit or load_in_fp8 or load_in_nvfp4 or vision or shared_vllm is not None):
+            raise ValueError("full_finetuning=True trains 16-bit weights on text; leave load_in_4bit, load_in_fp8, "
+                             "load_in_nvfp4, vision and shared_vllm out")
         from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoProcessor
 
         dtype = _dtype(dtype)
@@ -494,7 +502,23 @@ class MeepLanguageModel:
                               else f"FP8 e4m3 frozen weights computing in {dtype_name}" if load_in_fp8
                               else f"NVFP4 frozen weights and inputs computing in {dtype_name}" if load_in_nvfp4
                               else dtype_name))
+        if full_finetuning:
+            _full.prepare(model)
         return model, tokenizer
+
+    @staticmethod
+    def for_full_finetuning(model, use_gradient_checkpointing: Any = "auto", compile_layers: Any = "auto"):
+        """The model set to train every weight, in place of get_peft_model; returns it.
+
+        The weights stay in bfloat16, and the trainer's optimizer keeps the
+        rest of each one's float32 value, so that small updates are not lost
+        (see meepsquared._full). TRL's SFTTrainer and ORPOTrainer train it, on one
+        GPU or under DDP. use_gradient_checkpointing and compile_layers are
+        get_peft_model's. The model returned also has get_peft_model's
+        save_pretrained_merged and push_to_hub_merged, which write the whole
+        model in 16 bits.
+        """
+        return _full.prepare(model, use_gradient_checkpointing, compile_layers)
 
     @staticmethod
     def get_peft_model(

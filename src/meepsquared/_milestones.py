@@ -378,7 +378,8 @@ class Milestones(TrainerCallback):
         partial = final.with_name(final.name + ".partial")
         shutil.rmtree(partial, ignore_errors=True)
         # meepsquared's adapter save reads the adapter's parameters alone, never the frozen expert stacks
-        _save.save(model, partial, tokenizer=tokenizer, save_method="lora")
+        # With full fine-tuning there is no adapter, and the whole model is saved
+        _save.save(model, partial, tokenizer=tokenizer, save_method=_save.trained_method(model))
         # The seconds of each part: the save, the generation, the scoring
         parts = {"saving": round(time.perf_counter() - began, 1)}
         record = {"step": step, "planned_steps": state.max_steps, "folder": str(final)}

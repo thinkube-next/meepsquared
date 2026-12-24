@@ -384,9 +384,8 @@ def time_steps(trainer, shape, accumulation: int, steps: int, eval_shape=None,
     without them.
     """
     import torch
-    from transformers import Trainer
 
-    from meepsquared import _checkpointing, _mps, _unified_memory
+    from meepsquared import _checkpointing, _full, _mps, _unified_memory
 
     model = trainer.model
     args = trainer.args
@@ -395,12 +394,13 @@ def time_steps(trainer, shape, accumulation: int, steps: int, eval_shape=None,
     on_mps = device.type == "mps"
     shared = on_gpu and _unified_memory.shares_system_memory(device.index if device.index is not None else 0)
     trained = [p for p in model.parameters() if p.requires_grad]
-    kept = [p.detach().clone() for p in trained]
+    # With every weight trained, the copies are as large as the model: they are kept in the host's memory
+    kept = [p.detach().cpu().clone() if _full.is_full(model) else p.detach().clone() for p in trained]
     cpu_rng = torch.random.get_rng_state()
     cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
     mps_rng = torch.mps.get_rng_state() if on_mps else None
     was_training = model.training
-    optimizer_cls, optimizer_kwargs = Trainer.get_optimizer_cls_and_kwargs(args, model)
+    optimizer_cls, optimizer_kwargs = _full.optimizer_of(trainer)
     optimizer = optimizer_cls(trained, **optimizer_kwargs)
     inputs = inputs_of(shape, device)
     eval_inputs = inputs_of(eval_shape, device) if eval_shape is not None else None

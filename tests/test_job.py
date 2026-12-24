@@ -84,7 +84,7 @@ def test_yaml_reads_a_learning_rate_with_an_exponent(tmp_path):
     ({"model": "m", "data": "d", "steps": 3, "epochs": 1}, "not both"),
     ({"model": "m", "data": "d", "task": "grpo"}, "rewards"),
     ({"model": "m", "data": "d", "rewards": ["json:dumps"]}, "for GRPO"),
-    ({"model": "m", "data": "d", "method": "full"}, "method"),
+    ({"model": "m", "data": "d", "method": "prefix"}, "method"),
     ({"model": "m", "data": "d", "recipe": {"schedule": "linear"}}, "schedule"),
     ({"model": "m", "data": "d", "overrides": {"micro_batch": 0}}, "micro_batch"),
     ({"model": "m", "data": "d", "overrides": {"selective_layers": -1}}, "selective_layers"),

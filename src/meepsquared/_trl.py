@@ -62,7 +62,7 @@ import functools
 import inspect
 import os
 
-from meepsquared import _checkpointing, _preference
+from meepsquared import _checkpointing, _full, _preference
 
 _GIVEN = "_meepsquared_given"
 # Padded batches of a model with compiled layers are padded to a multiple of this
@@ -303,10 +303,13 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
         model, args = bound.arguments.get("model"), bound.arguments.get("args")
         info = getattr(model, "_meepsquared", None)
         cut_to, images, longest, end_to_end, packed = None, False, None, False, False
+        full = _full.is_full(model)
         if info is not None:
             if args is None:
                 name = str(model.config._name_or_path).rstrip("/").split("/")[-1]
                 args = bound.arguments["args"] = config_cls(output_dir=f"{name}-{kind.upper()}")
+            if full:
+                _full.check_trainer(kind, args, info)
             given = getattr(args, _GIVEN, set())
             images = _with_images(bound, info, kind)
             if images:
@@ -412,6 +415,8 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
             if cut_to is not None:
                 args.max_length = cut_to
         trainer = bound.arguments["self"]
+        if full:
+            _full.install(trainer)
         if info is not None and kind in _preference.TASKS:
             base = trainer.model.get_base_model() if hasattr(trainer.model, "get_base_model") else trainer.model
             if kind in _preference.REFERENCED:

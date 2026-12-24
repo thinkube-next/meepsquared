@@ -8,8 +8,8 @@ loaded. From the model's config, on PyTorch's meta device, it counts the paramet
 which LoRA's methods hold in 16 bits, FP8 or 4 bits, and the rest, held in 16 bits by all of them. A training needs:
 
 - the weights: WEIGHT_BYTES a parameter of the linear layers, 2 bytes a parameter of the rest;
-- LoRA's parameters on the targets, each with its gradient and the optimizer's state (TRAINABLE_BYTES and
-  meepsquared._checkpointing.optimizer_state_bytes);
+- the trained parameters: LoRA's on the targets, or with full fine-tuning every one (meepsquared._full); each with its
+  gradient and the optimizer's state (TRAINABLE_BYTES and meepsquared._checkpointing.optimizer_state_bytes);
 - the activations of one row of max_length tokens (DPO, KTO and ORPO: two) with every layer
   checkpointed: each layer's input kept, and one layer's whole forward held while it is recomputed
   (layer_activation_bytes); the logits too where the loss builds them (SFT and GRPO without Liger);
@@ -29,7 +29,7 @@ from typing import Optional
 
 # Bytes a parameter of the decoder's linear layers takes under each method: 16 bits; FP8 with its scales; NF4 with
 # double quantization (4 bits and some 0.13 bits of quantization state); NVFP4 with a scale per 16 values
-WEIGHT_BYTES = {"lora": 2.0, "fp8": 1.0, "qlora": 0.52, "nvfp4": 0.57}
+WEIGHT_BYTES = {"lora": 2.0, "full": 2.0, "fp8": 1.0, "qlora": 0.52, "nvfp4": 0.57}
 # Bytes of the parameters held in 16 bits by every method: embeddings, norms, the output layer
 OTHER_BYTES = 2
 # A LoRA parameter and its gradient, in 32 bits each at most
@@ -58,6 +58,7 @@ class Shape:
     hidden: int
     intermediate: int  # the MLP's intermediate size a token goes through (all of its routed experts')
     vocab: int
+    embedding: int = 0  # parameters of the embeddings, counted in `other` too
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,14 +69,15 @@ class Need:
     trainable: int
     activations: int
     margin: int
+    trained: str = "LoRA"  # what the trainable bytes are of
 
     @property
     def total(self) -> int:
         return self.weights + self.trainable + self.activations + self.margin
 
     def text(self) -> str:
-        return (f"{_gib(self.total)}: weights {_gib(self.weights)}, LoRA and optimizer {_gib(self.trainable)}, "
-                f"activations {_gib(self.activations)}, margin {_gib(self.margin)}")
+        return (f"{_gib(self.total)}: weights {_gib(self.weights)}, {self.trained} and optimizer "
+                f"{_gib(self.trainable)}, activations {_gib(self.activations)}, margin {_gib(self.margin)}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -108,7 +110,7 @@ def shape(model, targets, vision: bool = False) -> Shape:
     stays in 16 bits under every method, so its layers count among the other parameters."""
     import torch
 
-    from meepsquared import _vision
+    from meepsquared import _full, _vision
 
     linear = lora = 0
     output = model.get_output_embeddings()
@@ -124,7 +126,8 @@ def shape(model, targets, vision: bool = False) -> Shape:
     expert_size = getattr(config, "moe_intermediate_size", None)
     intermediate = routed * expert_size if routed and expert_size else config.intermediate_size
     return Shape(linear=linear, other=total - linear, lora_per_rank=lora, layers=config.num_hidden_layers,
-                 hidden=config.hidden_size, intermediate=intermediate, vocab=config.vocab_size)
+                 hidden=config.hidden_size, intermediate=intermediate, vocab=config.vocab_size,
+                 embedding=sum(w.numel() for w in _full.embeddings(model)))
 
 
 def model_shape(model_name: str, targets, trust_remote_code: bool = False, vision: bool = False) -> Shape:
@@ -151,13 +154,21 @@ def layer_activation_bytes(s: Shape, tokens: int) -> int:
 def need(s: Shape, method: str, max_length: int, rank: int, optimizer_state: int, margin: int,
          liger: bool = True, rows: int = 1) -> Need:
     """What a training of `rows` rows of `max_length` tokens needs with every layer checkpointed."""
+    from meepsquared import _full
+
     weights = int(s.linear * WEIGHT_BYTES[method] + s.other * OTHER_BYTES)
-    trainable = s.lora_per_rank * rank * (TRAINABLE_BYTES + optimizer_state)
+    if method == "full":
+        # A 16-bit gradient, the weight's low bits and the optimizer's state, the embeddings' in 32 bits
+        each = OTHER_BYTES + _full.LOW_BYTES + optimizer_state
+        trainable = ((s.linear + s.other) * each
+                     + s.embedding * (_full.wide_state_bytes(optimizer_state) - optimizer_state))
+    else:
+        trainable = s.lora_per_rank * rank * (TRAINABLE_BYTES + optimizer_state)
     tokens = rows * max_length
     activations = s.layers * tokens * s.hidden * ACTIVATION_BYTES + layer_activation_bytes(s, tokens)
     if not liger:
         activations += tokens * s.vocab * 4
-    return Need(weights, trainable, activations, margin)
+    return Need(weights, trainable, activations, margin, "gradients" if method == "full" else "LoRA")
 
 
 def lengths(start: int) -> list:
