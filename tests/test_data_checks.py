@@ -168,7 +168,7 @@ def test_source_weights_weight_each_micro_batch_loss(tokenizer, tmp_path):
 def test_wrong_data_settings_are_refused(recipe, message):
     with pytest.raises(ValueError, match=message):
         m2.Recipe(**recipe)
-    with pytest.raises(ValueError, match="SFT settings"):
+    with pytest.raises(ValueError, match="max_cut_share is an SFT setting and a DPO"):
         TrainingJob(model="m", data="d", task="grpo", rewards=["json:dumps"],
                     recipe=m2.Recipe(max_cut_share=0.1))
 

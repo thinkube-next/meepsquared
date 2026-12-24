@@ -35,11 +35,11 @@ Python 3.12, PyTorch 2.14 or 2.11 with CUDA from your environment, and the exact
 | SFT with LoRA and QLoRA, frozen weights in FP8, mixture of experts, GRPO generating with Transformers and with vLLM, shard-by-shard loading.
 
 | 2 × NVIDIA RTX 3090, 24 GB each, PCIe without NVLink
-| One GPU, DDP, FSDP2, QLoRA with DDP and FSDP2, a model spread over both.
+| One GPU, DDP, FSDP2, QLoRA with DDP and FSDP2, a model spread over both; DPO with LoRA and QLoRA, on one GPU and with DDP.
 |===
 
 == Models
 
 The models of the xref:benchmarks.adoc[benchmarks] are tested end to end. Other decoder-only models of Transformers load and train; Liger's kernels need a model type Liger patches, and `liger=False` trains any other.
 
-Training on images, with the vision layers frozen or trained, is tested on Qwen 3.5 (4B) and Gemma 4 (E4B); other families are refused with images. See xref:images.adoc[Images].
+Training on images, with the vision layers frozen or trained, is tested on Qwen 3.5 (4B) and Gemma 4 (E2B and E4B); other families are refused with images. See xref:images.adoc[Images].

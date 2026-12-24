@@ -10,7 +10,7 @@
     result = job.train()  # prints the plan, then trains with TRL
     result.save("out")    # the adapter; merged=True for a 16-bit model
 
-A job names the model, the data, the task ("sft" or "grpo") and the method
+A job names the model, the data, the task ("sft", "dpo" or "grpo") and the method
 ("lora", "qlora", "fp8" or "nvfp4"). Everything else is decided when the job is
 planned: the model is loaded with MeepLanguageModel.from_pretrained, LoRA is
 added with get_peft_model, the memory is measured on the real batch shape, and
@@ -36,7 +36,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-TASKS = ("sft", "grpo", "tagging", "choice")
+TASKS = ("sft", "dpo", "grpo", "tagging", "choice")
+# The tasks whose data is tokenized ahead (meepsquared._preprocess) and whose micro-batches are laid out from it
+# (meepsquared._batches)
+LAID_OUT = ("sft", "dpo")
 METHODS = ("lora", "qlora", "fp8", "nvfp4", "bottleneck")
 METHOD_NAMES = {"lora": "LoRA", "qlora": "QLoRA", "fp8": "LoRA on FP8 weights", "nvfp4": "LoRA on NVFP4 weights",
                 "bottleneck": "bottleneck adapters"}
@@ -96,6 +99,9 @@ COSINE_FLOOR = 0.1
 SPLIT = "train"
 # The Recipe fields that set GRPO's generation
 GRPO_RECIPE = ("generations", "max_completion_length", "temperature", "top_p", "top_k", "chat_template_kwargs")
+# DPO's learning rate: a pair's loss needs far smaller steps than learning to write its answers
+DPO_LEARNING_RATE = 5e-6
+DPO_LR_SOURCE = "the QLoRA DPO recipe of Hugging Face's alignment-handbook (zephyr-7b-dpo-qlora)"
 # meepsquared's vLLM support (meepsquared._vllm) needs this TRL
 VLLM_TRL = (1, 16)
 # The plan's time per step: optimizer steps timed on the largest micro-batch and on the median one, after one to
@@ -178,6 +184,7 @@ PROMPTS = "prompts"
 CONVERSATIONS = "conversations (messages)"
 PAIRS = "prompt and completion pairs"
 PLAIN_TEXT = "plain text"
+PREFERENCES = "preference pairs (chosen, rejected)"
 
 
 def data_format(columns, task: str) -> tuple[str, list]:
@@ -200,6 +207,13 @@ def data_format(columns, task: str) -> tuple[str, list]:
         if "prompt" in columns:
             return PROMPTS, columns
         raise ValueError(f"data has the columns {columns}; GRPO takes a 'prompt' column")
+    if task == "dpo":
+        if images:
+            raise NotImplementedError(f"data has a column of images ({image!r}); DPO trains on text")
+        if "chosen" in columns and "rejected" in columns:
+            return PREFERENCES, [name for name in ("prompt", "chosen", "rejected") if name in columns]
+        raise ValueError(f"data has the columns {columns}; DPO takes 'chosen' and 'rejected' answers, with their "
+                         "'prompt' or starting with it")
     if "messages" in columns:
         return CONVERSATIONS, ["messages"] + images
     if "prompt" in columns and "completion" in columns:
@@ -251,13 +265,13 @@ class Recipe:
     rank: LoRA's rank (16). alpha: LoRA's alpha (= rank, a scaling of 1).
     dropout: LoRA's dropout (0, get_peft_model's default). targets: the
     modules LoRA adapts (the attention and MLP projections).
-    learning_rate: 1e-4 up to 13B parameters, 5e-5 from 30B; with a token
+    learning_rate: 1e-4 up to 13B parameters, 5e-5 from 30B, and 5e-6 for DPO; with a token
     budget these hold at 8 x 1024 tokens per update, and another budget
     scales them with the square root of the ratio.
     schedule: "constant" (after a warm-up) or "cosine" (decay to a tenth over
     the planned steps). warmup_steps: 100, or 5% of the planned steps when
     fewer. effective_batch: examples per update (8 up to 13B parameters and
-    16 above; GRPO's batch, counted in completions). tokens_per_update: SFT
+    16 above; DPO's counted in pairs, GRPO's in completions). tokens_per_update: SFT
     only, off unless set: the batch as a token budget instead, each update
     taking as many conversations as fit it; "auto" for the largest budget
     that fits one forward pass, up to 32 x 1024 tokens, or a number of
@@ -271,8 +285,10 @@ class Recipe:
     prompt and completion pairs; plain text has no answers).
     vision_layers: SFT on data with images only, LoRA on the attention and MLP
     of the vision layers too (off: they stay frozen; see meepsquared._vision).
-    max_cut_share: SFT only, the largest share of examples whose answer
+    max_cut_share: SFT and DPO, the largest share of examples whose answer
     tokens max_length may cut; more is refused (unset: reported only).
+    beta: DPO only, how much the model is held to the one it started from
+    (TRL's default, 0.1); higher holds it closer.
     source_weights: SFT only, a weight for the loss of the rows of each
     origin kind of the data's _origin column, such as {"synthetic": 0.5}; a
     kind not given weighs 1 (see meepsquared._data_checks).
@@ -330,6 +346,7 @@ class Recipe:
     chat_template_kwargs: Optional[dict] = None
     vision_layers: Optional[bool] = None
     max_cut_share: Optional[float] = None
+    beta: Optional[float] = None
     source_weights: Optional[dict] = None
     labels: Optional[list] = None
     words: Optional[str] = None
@@ -391,7 +408,7 @@ class Recipe:
         if self.tokens_per_update is not None and self.effective_batch is not None:
             raise ValueError(f"tokens_per_update={self.tokens_per_update} and effective_batch={self.effective_batch} "
                              "both state the batch per update; give one: tokens, or examples")
-        for name in ("learning_rate", "max_grad_norm", "temperature"):
+        for name in ("learning_rate", "max_grad_norm", "temperature", "beta"):
             _check_positive(name, getattr(self, name), (int, float))
         for name in ("experts", "answers_only", "vision_layers"):
             value = getattr(self, name)
@@ -476,7 +493,7 @@ class Overrides:
     inside the training process, holding the routed expert stacks once for
     the trainer and for vLLM (see meepsquared._shared_vllm); None, the
     default, with Transformers' generate. qwen3_5_moe models, LoRA or FP8.
-    swap: the person's choice to train an SFT or GRPO job that does not fit
+    swap: the person's choice to train an SFT, DPO or GRPO job that does not fit
     the memory it has, swapping, which may be many times slower (see
     meepsquared._fit); refused on a GPU that shares the system's memory,
     whose allocations are pinned.
@@ -780,9 +797,11 @@ class TrainingJob:
         and the method must match how it was loaded).
     data: a Hugging Face dataset id, a local .jsonl, .json or .parquet file,
         or a datasets.Dataset, holding conversations ("messages"), prompt and
-        completion pairs, or plain text ("text"); for GRPO, prompts.
-    task: "sft" or "grpo". method: "lora", "qlora" (4-bit weights), "fp8" or "nvfp4" (Blackwell's FP4).
-        None (in YAML also "auto") is auto mode's: for SFT and GRPO, LoRA where
+        completion pairs, or plain text ("text"); for DPO, pairs of answers
+        ("chosen", "rejected") with their "prompt" or starting with it; for
+        GRPO, prompts.
+    task: "sft", "dpo" or "grpo". method: "lora", "qlora" (4-bit weights), "fp8" or "nvfp4" (Blackwell's FP4).
+        None (in YAML also "auto") is auto mode's: for SFT, DPO and GRPO, LoRA where
         it fits the memory, else QLoRA (see meepsquared._fit); "lora" for the
         other tasks.
     steps or epochs: how long; one epoch when neither is given.
@@ -794,7 +813,7 @@ class TrainingJob:
     report_to: where the trainer reports its metrics, as Transformers'
         report_to takes it ("mlflow", or a list); Transformers' default
         ("none") when not given.
-    eval_data: SFT's evaluation data, in the forms data takes, or a
+    eval_data: SFT's and DPO's evaluation data, in the forms data takes, or a
         datasets.DatasetDict; eval_split: its split, EVAL_SPLIT by default
         for a dataset id, required for a DatasetDict, refused for a file or a
         datasets.Dataset. eval_share instead: the share of the training data
@@ -819,7 +838,7 @@ class TrainingJob:
         last step), so that they come often at the start of a training and
         seldom later; without it, at equal distances. See
         meepsquared._milestones.
-    preprocessed: SFT and choice: the folder of the data preprocessed by
+    preprocessed: SFT, DPO and choice: the folder of the data preprocessed by
         job.preprocess(cache_dir) (meepsquared._preprocess), read memory-mapped
         after the check that it was made from this job's inputs. Without it,
         the plan preprocesses the data first, into <output>/preprocessed; a
@@ -944,7 +963,7 @@ class TrainingJob:
         if self.task == "grpo" and (self.eval_data is not None or self.eval_share is not None):
             raise ValueError("eval_data and eval_share are SFT settings and tagging settings: GRPO's reward is its "
                              "measure")
-        if self.task not in ("sft", "choice") and self.preprocessed is not None:
+        if self.task not in ("sft", "dpo", "choice") and self.preprocessed is not None:
             raise ValueError("preprocessed is an SFT setting, and a choice setting: GRPO's prompts are not tokenized "
                              "ahead")
         if self.task == "grpo" and self.timed_steps:
@@ -955,18 +974,25 @@ class TrainingJob:
             raise ValueError(f"rewards are for GRPO, and the task is {self.task!r}")
         if self.rewards is not None and not isinstance(self.rewards, (list, tuple)):
             raise ValueError("rewards must be a list of reward functions")
-        if self.task != "sft" and self.overrides.padding_free is not None:
-            raise ValueError("overrides.padding_free is an SFT setting; GRPO's batches are TRL's")
+        if self.task not in LAID_OUT and self.overrides.padding_free is not None:
+            raise ValueError("overrides.padding_free is an SFT setting and a DPO setting; GRPO's batches are TRL's")
+        if self.task == "dpo":
+            self._check_dpo()
+        elif self.recipe.beta is not None:
+            raise ValueError("recipe.beta is a DPO setting")
         if self.task != "grpo":
             for name in GRPO_RECIPE:
                 if getattr(self.recipe, name) is not None:
                     raise ValueError(f"recipe.{name} is a GRPO setting")
             if self.overrides.vllm is not None:
                 raise ValueError("overrides.vllm is a GRPO setting: vLLM generates GRPO's completions")
-        if self.task != "sft" and (self.recipe.max_cut_share is not None or self.recipe.source_weights is not None):
-            raise ValueError("recipe.max_cut_share and recipe.source_weights are SFT settings")
+        if self.task not in LAID_OUT and self.recipe.max_cut_share is not None:
+            raise ValueError("recipe.max_cut_share is an SFT setting and a DPO setting")
+        if self.task != "sft" and self.recipe.source_weights is not None:
+            raise ValueError("recipe.source_weights is an SFT setting")
         if self.task != "sft" and self.recipe.answers_only is not None:
-            raise ValueError("recipe.answers_only is an SFT setting; GRPO's loss is on the completions already")
+            raise ValueError("recipe.answers_only is an SFT setting; the loss of DPO and GRPO is on the answers "
+                             "already")
         if self.task != "sft" and self.recipe.vision_layers is not None:
             raise ValueError("recipe.vision_layers is an SFT setting: the other tasks train on text")
         if self.task == "grpo" and self.recipe.tokens_per_update is not None:
@@ -1004,6 +1030,17 @@ class TrainingJob:
                 isinstance(self.report_to, str)
                 or (isinstance(self.report_to, (list, tuple)) and all(isinstance(r, str) for r in self.report_to))):
             raise ValueError(f"report_to must be a name such as 'mlflow', or a list of names, not {self.report_to!r}")
+
+    def _check_dpo(self) -> None:
+        """What a DPO job refuses."""
+        if self.method in ("fp8", "nvfp4"):
+            raise NotImplementedError(f"method={self.method!r}: DPO trains with 'lora' or 'qlora'")
+        if self.recipe.dropout:
+            raise ValueError("recipe.dropout: DPO compares the model with the one it started from, and TRL trains it "
+                             "without dropout; leave it unset or 0")
+        if self.recipe.tokens_per_update is not None:
+            raise ValueError("recipe.tokens_per_update is an SFT setting; DPO's batch counts pairs, "
+                             "recipe.effective_batch")
 
     def _check_choice(self) -> None:
         """What a choice job takes (see meepsquared._choice_job), and what it refuses."""
@@ -1163,7 +1200,7 @@ class TrainingJob:
             if self.task == "sft":
                 return self._reuse_sft(earlier, reused_from)
             raise MeasureAgain(f"a {self.task} plan reuses no measurements")
-        if self.task in ("sft", "grpo"):
+        if self.task in ("sft", "dpo", "grpo"):
             fit = self._fitting()
             if not fit.fits and not self.overrides.swap:
                 return self._unfitted_plan(fit)
@@ -1233,7 +1270,7 @@ class TrainingJob:
                     memory_request_bytes=earlier.memory_request_bytes, measurements=carried)
 
     def _fitting(self):
-        """What an SFT or GRPO job loads and whether it fits (meepsquared._fit), decided once. A resumed training
+        """What an SFT, DPO or GRPO job loads and whether it fits (meepsquared._fit), decided once. A resumed training
         loads what its first session loaded; a model given loaded, what it is; off a CUDA GPU, or on several, auto
         mode's method is LoRA, as the memory is not read here."""
         from meepsquared import _checkpointing, _fit
@@ -1279,8 +1316,11 @@ class TrainingJob:
         methods = ("lora",) if overrides.milestone_engine == "vllm" else _fit.AUTO_METHODS
         fit = _fit.choose(shape, free, margin, self.method, recipe.max_length, MAX_LENGTH,
                           recipe.rank if recipe.rank is not None else RANK,
-                          _checkpointing.optimizer_state_bytes(optimizer), liger=overrides.liger is not False,
-                          may_cut=self.task == "sft" and not images, methods=methods)
+                          _checkpointing.optimizer_state_bytes(optimizer),
+                          # DPO's loss never builds the logits, with or without Liger
+                          liger=overrides.liger is not False or self.task == "dpo",
+                          may_cut=self.task in LAID_OUT and not images, methods=methods,
+                          rows=2 if self.task == "dpo" else 1)
         if way is not None:
             fit = dataclasses.replace(fit, swap=way)
         self._fit = fit
@@ -1310,7 +1350,7 @@ class TrainingJob:
                     free_bytes=fit.free, decisions=_ordered(decisions), fits=False, needed_bytes=fit.need.total)
 
     def trainer(self):
-        """TRL's SFTTrainer or GRPOTrainer, set up as train() would run it, not trained."""
+        """TRL's SFTTrainer, DPOTrainer or GRPOTrainer, set up as train() would run it, not trained."""
         return self._prepare().trainer
 
     def train(self, resume: bool = False, stop_file=None, status_file=None, stop_on_sigterm: bool = False,
@@ -1348,7 +1388,7 @@ class TrainingJob:
     def _train(self, resume: bool, stop, status, losses_file=None) -> Result:
         import torch
 
-        if not resume and self.task in ("sft", "grpo"):
+        if not resume and self.task in ("sft", "dpo", "grpo"):
             fit = self._fitting()
             if not fit.fits and not self.overrides.swap:
                 raise RuntimeError(f"this training does not fit the memory it has: it {fit.memory_text()}. "
@@ -1729,7 +1769,7 @@ class TrainingJob:
                                  "meepsquared sends the trained weights to vLLM under their checkpoint names"))
 
     def preprocess(self, cache_dir, cores: Optional[int] = None, say=print):
-        """SFT's data tokenized, checked and cut, into `<cache_dir>/<key>` (see meepsquared._preprocess); found
+        """SFT's or DPO's data tokenized, checked and cut, into `<cache_dir>/<key>` (see meepsquared._preprocess); found
         there when made before from the same inputs. Returns the Outcome: folder, key, found, report."""
         from meepsquared import _preprocess
 
@@ -1747,22 +1787,33 @@ class TrainingJob:
         model with compiled layers to a multiple (see meepsquared._trl), and the
         Loading says so.
         """
-        from trl import SFTConfig, SFTTrainer
+        from trl import DPOConfig, DPOTrainer, SFTConfig, SFTTrainer
 
         from meepsquared import _batches, _checkpointing, _trl
 
+        dpo = self.task == "dpo"
+        trainer_cls, config_cls = (DPOTrainer, DPOConfig) if dpo else (SFTTrainer, SFTConfig)
+        # DPOTrainer takes tokenized pairs as they are (meepsquared._preference.skip_tokenized)
+        as_it_is = {} if dpo else {"dataset_kwargs": {"skip_prepare_dataset": True}}
+        base = peft_model.get_base_model()
+        forward = base.__dict__.get("forward")
         was = peft_model._meepsquared_gradient_checkpointing, peft_model._meepsquared_compile_layers
         peft_model._meepsquared_gradient_checkpointing = len(_checkpointing.layers(peft_model))
         peft_model._meepsquared_compile_layers = False
         try:
             # A batch of 2 rows: TRL warns about padding-free training with a batch of 1 row, which a reader would
             # take for the training's
-            trainer = SFTTrainer(model=peft_model,
-                                 args=SFTConfig(max_length=None, per_device_train_batch_size=2,
-                                                gradient_accumulation_steps=1, max_steps=1, report_to=[],
-                                                dataset_kwargs={"skip_prepare_dataset": True}, **args),
-                                 train_dataset=dataset, eval_dataset=eval_dataset, processing_class=tokenizer)
+            trainer = trainer_cls(model=peft_model,
+                                  args=config_cls(max_length=None, per_device_train_batch_size=2,
+                                                  gradient_accumulation_steps=1, max_steps=1, report_to=[],
+                                                  **as_it_is, **args),
+                                  train_dataset=dataset, eval_dataset=eval_dataset, processing_class=tokenizer)
         finally:
+            if dpo:
+                # The trainer that trains puts its own forward on the model
+                base.__dict__.pop("forward", None)
+                if forward is not None:
+                    base.forward = forward
             peft_model._meepsquared_gradient_checkpointing, peft_model._meepsquared_compile_layers = was
         loading = _batches.loading(trainer)
         if was[1] and loading.padded and "pad_to_multiple_of" not in args:
@@ -1771,7 +1822,7 @@ class TrainingJob:
 
     def _data(self, peft_model, tokenizer, folder, kind: str, markers, answer_args: dict, max_length: int,
               args: dict) -> _Data:
-        """SFT's data as preprocessed in `folder` (see meepsquared._preprocess), memory-mapped, after the check
+        """SFT's or DPO's data as preprocessed in `folder` (see meepsquared._preprocess), memory-mapped, after the check
         that the folder was made from this job's inputs."""
         from meepsquared import _preprocess, _vision
 
@@ -1834,11 +1885,11 @@ class TrainingJob:
             return self._prepared
         import torch
 
-        from trl import GRPOConfig, SFTConfig
+        from trl import DPOConfig, GRPOConfig, SFTConfig
 
         from meepsquared import (_allocator, _batches, _checkpointing, _compile, _data_checks, _fused, _liger,
-                                 _milestones, _moe, _mps, _preprocess, _selective, _sessions, _unified_memory, _vision,
-                                 chat_templates)
+                                 _milestones, _moe, _mps, _preference, _preprocess, _selective, _sessions,
+                                 _unified_memory, _vision, chat_templates)
         from meepsquared.models import (DEFAULT_TARGETS, MeepLanguageModel, MeepVisionModel, _fused_wanted,
                                         keeps_examples_apart)
 
@@ -1852,7 +1903,7 @@ class TrainingJob:
         method = fit.method
         fit_decisions = self._fit_decisions(fit)
         dataset = source = eval_source = None
-        if self.task == "sft":
+        if self.task in LAID_OUT:
             # The data is preprocessed (tokenized, checked, cut) before the model loads: by the caller, into
             # the folder given as `preprocessed`, else here, into the output folder. A length the fit lowered
             # cuts the data again, here
@@ -1983,10 +2034,11 @@ class TrainingJob:
 
         # The batch. By default it counts examples (GRPO: completions, as TRL's batches do). With
         # Recipe(tokens_per_update=...), SFT counts it in tokens instead: a budget per update, each
-        # micro-batch holding as many conversations as fit its share (meepsquared._batches). SFT's
-        # micro-batches are laid out ahead for the whole training, in a seeded order, and the largest
-        # of them is measured; the trainer then trains that layout. GRPO's micro-batch is measured at
-        # its bound, rows of max_length. The checkpointed layers follow from the batch measured.
+        # micro-batch holding as many conversations as fit its share (meepsquared._batches). DPO counts pairs,
+        # each two sequences of the micro-batch. SFT's and DPO's micro-batches are laid out ahead for the whole
+        # training, in a seeded order, and the largest of them is measured; the trainer then trains that layout.
+        # GRPO's micro-batch is measured at its bound, rows of max_length. The checkpointed layers follow from the
+        # batch measured.
         world = int(os.environ.get("WORLD_SIZE", 1))
         by_tokens = self.task == "sft" and recipe.tokens_per_update is not None
         measured_budget = recipe.tokens_per_update == AUTO
@@ -2011,7 +2063,7 @@ class TrainingJob:
         # A resumed training keeps the first session's batch and layout, and measures nothing
         measure = (need_auto or device.type in ("cuda", "mps")) and first is None
         measured = {}
-        # SFT: the data as preprocessed, memory-mapped (see _data); the micro-batches are laid out
+        # SFT and DPO: the data as preprocessed, memory-mapped (see _data); the micro-batches are laid out
         # from the examples' lengths
         prepared, lengths, loading, markers, answer_args, data = None, None, None, None, {}, None
         trainer_answer_args = {}
@@ -2020,8 +2072,15 @@ class TrainingJob:
         eval_prepared, held = None, 0
         base_args = {"output_dir": output, "bf16": base_dtype == torch.bfloat16, "fp16": base_dtype == torch.float16,
                      "use_cpu": device.type == "cpu"}
-        if self.task == "sft":
-            markers = self._answers(kind, tokenizer, answer_args, decisions, report.get("images"))
+        pairs = self.task == "dpo"
+
+        def lengths_of(tokenized) -> list:
+            """The tokens of each sequence: an example of SFT's, each answer of a pair of DPO's with its prompt."""
+            return _preference.lengths(tokenized, max_length) if pairs else _batches.lengths(tokenized, max_length)
+
+        if self.task in LAID_OUT:
+            if not pairs:
+                markers = self._answers(kind, tokenizer, answer_args, decisions, report.get("images"))
             # The preprocessed data carries TRL's labels, built with assistant_only_loss where the plan says so;
             # TRL refuses the setting itself on tokenized data, which it takes for not conversational. Data with
             # images is tokenized as it trains, and keeps the setting
@@ -2032,13 +2091,18 @@ class TrainingJob:
                                   else {})})
             prepared, eval_prepared, loading, held = data.train, data.eval, data.loading, data.held
             decisions.append(data.decision)
-            weights_text = (", ".join(f"{kind} rows x{weight:g}" for kind, weight in recipe.source_weights.items())
-                            + "; every other kind x1" if recipe.source_weights is not None else "none")
-            decisions.append(Decision("source_weights", "weights", recipe.source_weights, weights_text,
-                                      "each micro-batch holds rows of one origin kind, and its loss is multiplied "
-                                      "by the kind's weight" if recipe.source_weights is not None
-                                      else "every row's loss weighs the same"))
-            lengths = _batches.lengths(prepared, max_length)
+            if not pairs:
+                weights_text = (", ".join(f"{kind} rows x{weight:g}" for kind, weight in recipe.source_weights.items())
+                                + "; every other kind x1" if recipe.source_weights is not None else "none")
+                decisions.append(Decision("source_weights", "weights", recipe.source_weights, weights_text,
+                                          "each micro-batch holds rows of one origin kind, and its loss is multiplied "
+                                          "by the kind's weight" if recipe.source_weights is not None
+                                          else "every row's loss weighs the same"))
+            lengths = lengths_of(prepared)
+        def sequences_of(batches) -> list:
+            """The micro-batches as the sequences they hold, places in `lengths`: a pair of DPO's data holds two."""
+            return _preference.sequences(batches) if pairs else batches
+
         # With a token budget: the budget of each process in rows (slots) of max_length tokens
         slots = None
         layouts = {}
@@ -2056,7 +2120,8 @@ class TrainingJob:
             """The micro-batches of the whole training with this batch (see batching), laid out ahead."""
             if (micro, budget_rows) not in layouts:
                 accumulation, budget = batching(micro, budget_rows)
-                layouts[micro, budget_rows] = _batches.lay_out(lengths, loading, accumulation, self.steps,
+                examples = lengths[::2] if pairs else lengths
+                layouts[micro, budget_rows] = _batches.lay_out(examples, loading, accumulation, self.steps,
                                                                self.epochs, micro=None if by_tokens else micro,
                                                                budget=budget,
                                                                kinds=data.kinds if data.weights is not None else None)
@@ -2065,14 +2130,17 @@ class TrainingJob:
         def shape(micro: int, budget_rows: Optional[int]) -> _checkpointing.Shape:
             if lengths is None:
                 return _checkpointing.Shape(micro, max_length)
-            return _checkpointing.largest_batch(laid_out(micro, budget_rows).trained, lengths, not loading.padded,
-                                                loading.multiple)
+            return _checkpointing.largest_batch(sequences_of(laid_out(micro, budget_rows).trained), lengths,
+                                                not loading.padded, loading.multiple)
 
         def batch_text(micro: int, budget_rows: Optional[int]) -> str:
             if lengths is None:
                 return f"{shape(micro, budget_rows).text()}, the bound: GRPO generates its completions as it trains"
             if by_tokens:
                 bound = f"{micro} rows of {max_length} would be {micro * max_length:,}"
+            elif pairs:
+                longest = _preference.longest_pairs(lengths, micro, not loading.padded, loading.multiple)
+                bound = f"the data's {micro} longest pairs would be {longest.tokens:,}"
             else:
                 longest = _checkpointing.longest_examples(lengths, micro, max_length, not loading.padded,
                                                           loading.multiple)
@@ -2104,7 +2172,8 @@ class TrainingJob:
             return measured[batch]
 
         # Without a fused loss (Liger off), the output layer's logits and the loss's copies of them, measured apart
-        fused_loss = bool(model._meepsquared.get("liger"))
+        # (TRL's fused LM head computes DPO's without them)
+        fused_loss = bool(model._meepsquared.get("liger")) or pairs
         heads = {}
 
         def head(micro: int, budget_rows: Optional[int]) -> int:
@@ -2208,7 +2277,7 @@ class TrainingJob:
                           else first["micro_batch"]["value"] if first is not None else None)
             micro = overrides.micro_batch if overrides.micro_batch is not None else micro_auto
             accumulation = batching(micro, None)[0]
-            share = f"{per_process} examples"
+            share = f"{per_process} {'pairs' if pairs else 'examples'}"
 
         figures = tower_figures = None
         if measure:
@@ -2294,7 +2363,7 @@ class TrainingJob:
             accumulation_why = "tokens per update / (tokens per forward pass x processes)"
         else:
             decisions.append(_decide("effective_batch", "batch", recipe.effective_batch, effective_auto,
-                                     lambda n: f"{n} examples per update",
+                                     lambda n: f"{n} {'pairs' if pairs else 'examples'} per update",
                                      f"{effective_why}; {BY_EXAMPLES}" if self.task == "sft" else effective_why))
 
             def micro_text(rows) -> str:
@@ -2317,7 +2386,7 @@ class TrainingJob:
                         f"{REFERENCE_TOKENS:,}) = {math.sqrt(tokens / REFERENCE_TOKENS):.3g} for this batch "
                         f"({RATE_RULE}); {size_why}")
         else:
-            rate_auto, rate_why = rate_base, size_why
+            rate_auto, rate_why = (DPO_LEARNING_RATE, DPO_LR_SOURCE) if pairs else (rate_base, size_why)
         rate = recipe.learning_rate if recipe.learning_rate is not None else rate_auto
         decisions.append(_decide("learning_rate", "learning rate", recipe.learning_rate, rate_auto,
                                  lambda r: f"{r:g}", rate_why))
@@ -2326,6 +2395,7 @@ class TrainingJob:
         decisions.append(Decision("max_length", "tokens", max_length,
                                   f"up to {max_length} per example"
                                   + (", prompt and completion" if self.task == "grpo" else "")
+                                  + (", the prompt with each of its answers" if pairs else "")
                                   + (", its images counted" if images else ""),
                                   "as given" if recipe.max_length is not None else fit.length_reason))
         if self.task == "grpo":
@@ -2355,8 +2425,13 @@ class TrainingJob:
                 args[name] = getattr(recipe, name)
         if self.report_to is not None:
             args["report_to"] = list(self.report_to) if isinstance(self.report_to, tuple) else self.report_to
-        if self.task == "sft":
-            from trl import SFTTrainer
+        if pairs:
+            decisions.append(_decide("beta", "beta", recipe.beta, _default(DPOConfig, "beta"), lambda b: f"{b:g}",
+                                     "TRL's default; higher holds the model closer to the one it started from"))
+            if recipe.beta is not None:
+                args["beta"] = recipe.beta
+        if self.task in LAID_OUT:
+            from trl import DPOTrainer, SFTTrainer
 
             args.update(trainer_answer_args)
             # from_pretrained decided whether the model can train padding-free, and why not
@@ -2366,16 +2441,18 @@ class TrainingJob:
                 raise ValueError(f"overrides.padding_free=True, and this model cannot train padding-free: {refusal}")
             if overrides.padding_free is not None:
                 args["padding_free"] = overrides.padding_free
-            # Tokenized already, for the layout of the batches (see _tokenized)
-            args["dataset_kwargs"] = {"skip_prepare_dataset": True}
+            if not pairs:
+                # Tokenized already, for the layout of the batches; DPOTrainer sees that itself (see _preference)
+                args["dataset_kwargs"] = {"skip_prepare_dataset": True}
             if eval_prepared is not None:
                 # Evaluated every eval_every steps, in micro-batches of the training's size, the loss alone
                 every_auto = max(1, math.ceil(laid_out(micro, slots).steps / EVALUATIONS))
                 every = self.eval_every if self.eval_every is not None else every_auto
                 args.update(eval_strategy="steps", eval_steps=every, per_device_eval_batch_size=micro,
                             prediction_loss_only=True)
-            trainer = SFTTrainer(model=peft_model, args=SFTConfig(max_length=max_length, **args),
-                                 train_dataset=prepared, eval_dataset=eval_prepared, processing_class=tokenizer)
+            trainer_cls, config = (DPOTrainer, DPOConfig) if pairs else (SFTTrainer, SFTConfig)
+            trainer = trainer_cls(model=peft_model, args=config(max_length=max_length, **args),
+                                  train_dataset=prepared, eval_dataset=eval_prepared, processing_class=tokenizer)
             if markers is not None:
                 chat_templates.train_on_responses_only(trainer, instruction_part=markers[0],
                                                        response_part=markers[1])
@@ -2396,9 +2473,9 @@ class TrainingJob:
                                   train_dataset=dataset, processing_class=tokenizer)
             decisions.append(Decision("padding_free", "batches", False, "padded", "GRPO's batches are TRL's"))
 
-        # The steps as the trainer will count them, and the warm-up from them. SFT trains the
+        # The steps as the trainer will count them, and the warm-up from them. SFT and DPO train the
         # micro-batches laid out for the measurement (meepsquared._batches)
-        if self.task == "sft":
+        if self.task in LAID_OUT:
             laid = laid_out(micro, slots)
             _batches.install(trainer, laid)
             if data.weights is not None:
@@ -2482,7 +2559,7 @@ class TrainingJob:
         # the median one; each step is priced on the line through the two, at the mean micro-batch the training runs
         timed = self.timed_steps if self.timed_steps is not None else TIMED_STEPS
         seconds_per_step = estimated = timing = None
-        if self.task != "sft":
+        if self.task not in LAID_OUT:
             time_why = "GRPO's steps generate their completions, which timed training steps would leave out"
         elif timed == 0:
             time_why = "timed_steps=0"
@@ -2494,11 +2571,12 @@ class TrainingJob:
             if lengths is None:
                 trained_shapes = [_checkpointing.Shape(micro, max_length)]
             else:
-                trained_shapes = _checkpointing.batch_shapes(laid_out(micro, slots).trained, lengths,
+                trained_shapes = _checkpointing.batch_shapes(sequences_of(laid_out(micro, slots).trained), lengths,
                                                              not loading.padded, loading.multiple)
             largest = max(trained_shapes, key=lambda s: s.tokens)
             median = _checkpointing.median_batch(trained_shapes)
-            inputs_of = _sessions.language_model_inputs
+            inputs_of = (_preference.inputs_of(_preference.answer_share(prepared)) if pairs
+                         else _sessions.language_model_inputs)
             if images:
                 # The job's own micro-batches: with images, a batch cannot be made from its lengths alone
                 def inputs_of(batch, device):
@@ -2512,11 +2590,11 @@ class TrainingJob:
             eval_mean = 0.0
             if evaluations:
                 # The evaluation's batches: `micro` consecutive rows each, as its sequential loader takes them
-                eval_lengths = _batches.lengths(eval_prepared, max_length)
-                eval_batches_of = [range(start, min(start + micro, len(eval_lengths)))
-                                   for start in range(0, len(eval_lengths), micro)]
-                eval_shapes = _checkpointing.batch_shapes(eval_batches_of, eval_lengths, not loading.padded,
-                                                          loading.multiple)
+                eval_lengths = lengths_of(eval_prepared)
+                eval_batches_of = [range(start, min(start + micro, len(eval_prepared)))
+                                   for start in range(0, len(eval_prepared), micro)]
+                eval_shapes = _checkpointing.batch_shapes(sequences_of(eval_batches_of), eval_lengths,
+                                                          not loading.padded, loading.multiple)
                 eval_largest = max(eval_shapes, key=lambda s: s.tokens)
                 eval_median = _checkpointing.median_batch(eval_shapes)
                 eval_mean = _checkpointing.mean_tokens(eval_shapes)
@@ -2680,7 +2758,8 @@ ORDER = ["gpus", "method", "fit", "loading", "allocator_cap", "weights", "attent
          "micro_batch",
          "accumulation", "order", "rank",
          "alpha", "dropout", "targets", "vision_layers", "experts", "optimizer", "learning_rate", "schedule", "warmup_steps",
-         "max_grad_norm", "weight_decay", "length", "duration", "shares", "memory", "measurements", "evaluation", "milestones",
+         "max_grad_norm", "weight_decay", "beta", "length", "duration", "shares", "memory", "measurements", "evaluation",
+         "milestones",
          "milestone_weights", "milestone_engine",
          "data_checks",
          "source_weights", "max_length", "answers_only", "labels", "words", "bottleneck", "head_dropout", "keep",
@@ -2734,14 +2813,16 @@ def _liger_text(args) -> str:
     if not args.use_liger_kernel:
         return "off"
     config = args.liger_kernel_config or {}
+    # TRL's fused LM head computes DPO's loss in place of Liger's
+    fused_loss = config.get("fused_linear_cross_entropy") is not False
     if config.get("rms_norm") is False:
-        return "the fused loss only, as the layers are compiled"
+        return f"{'the fused loss only' if fused_loss else 'nothing'}, as the layers are compiled"
     without = []
     if config.get("swiglu") is False:
         without.append("its SwiGLU: the fused LoRA MLP runs instead")
     if config.get("rope") is False:
         without.append("its rotary embedding: it writes over outputs selective recomputation keeps")
-    return "kernels and fused loss" + "".join(f", without {part}" for part in without)
+    return ("kernels and fused loss" if fused_loss else "kernels") + "".join(f", without {part}" for part in without)
 
 
 def _timed_steps_fitting(trainer, peft_model, shape, accumulation: int, timed: int, eval_shape, layout, figures,

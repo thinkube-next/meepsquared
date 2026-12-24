@@ -21,7 +21,7 @@ These calls have Unsloth's shape. They are Meep²'s lower-level calls: a trainin
 * `for_inference(model)` and `for_training(model)`.
 * `model.save_pretrained_merged(directory, tokenizer, save_method)` and `model.push_to_hub_merged(repo_id, tokenizer, save_method, token)`.
 * `train_on_responses_only(trainer, instruction_part, response_part)`.
-* TRL's `SFTTrainer` and `GRPOTrainer` take their settings from the model, as with Unsloth: padding-free batches, gradient checkpointing.
+* TRL's `SFTTrainer`, `DPOTrainer` and `GRPOTrainer` take their settings from the model, as with Unsloth: padding-free batches, gradient checkpointing.
 
 xref:api.adoc[API] lists their arguments.
 
@@ -93,7 +93,7 @@ What changes:
 | Not offered; convert a 16-bit save with llama.cpp's converter.
 
 | `FastVisionModel`
-| `MeepVisionModel`, for Qwen 3.5 and Gemma 4 E4B, with TRL's `SFTTrainer`, or a `TrainingJob`; no data collator is given. See xref:images.adoc[Images].
+| `MeepVisionModel`, for Qwen 3.5, Gemma 4 E2B and Gemma 4 E4B, with TRL's `SFTTrainer`, or a `TrainingJob`; no data collator is given. See xref:images.adoc[Images].
 
 | `finetune_vision_layers=True`
 | The same, on a model loaded with `MeepVisionModel`. The default is `False`: only the language layers train.

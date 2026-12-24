@@ -106,6 +106,12 @@ def test_yaml_reads_a_learning_rate_with_an_exponent(tmp_path):
     ({"model": "m", "data": "d", "recipe": {"tokens_per_update": "lots"}}, "'auto' or a positive number"),
     ({"model": "m", "data": "d", "task": "grpo", "rewards": ["json:dumps"], "recipe": {"tokens_per_update": 8192}},
      "SFT setting"),
+    ({"model": "m", "data": "d", "recipe": {"beta": 0.2}}, "DPO setting"),
+    ({"model": "m", "data": "d", "task": "dpo", "recipe": {"beta": 0}}, "beta"),
+    ({"model": "m", "data": "d", "task": "dpo", "recipe": {"dropout": 0.1}}, "without dropout"),
+    ({"model": "m", "data": "d", "task": "dpo", "recipe": {"tokens_per_update": 8192}}, "counts pairs"),
+    ({"model": "m", "data": "d", "task": "dpo", "recipe": {"answers_only": True}}, "SFT setting"),
+    ({"model": "m", "data": "d", "task": "dpo", "rewards": ["json:dumps"]}, "for GRPO"),
 ])
 def test_a_wrong_job_is_refused(fields, message):
     with pytest.raises(ValueError, match=message):

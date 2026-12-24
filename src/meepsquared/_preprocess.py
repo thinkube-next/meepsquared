@@ -1,7 +1,7 @@
 # Copyright Alejandro Martínez Corriá and the Thinkube contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""SFT's data tokenized, checked and cut once, kept as Arrow files keyed by what made them.
+"""SFT's and DPO's data tokenized, checked and cut once, kept as Arrow files keyed by what made them.
 
 The data of a training job goes through the model's chat template and
 tokenizer (TRL's own tokenization, run without a trainer), the labels of the
@@ -37,7 +37,8 @@ CACHE_FOLDER = "cache"
 # TRL's default seed (TrainingArguments.seed): the trainer's loader and the held-out share draw with it
 SEED = 42
 # The columns the tokenization reads; the tokens stand for them in the files kept
-TEXT_COLUMNS = ("messages", "text", "prompt", "completion", "conversations", "tools", "chat_template_kwargs")
+TEXT_COLUMNS = ("messages", "text", "prompt", "completion", "conversations", "tools", "chat_template_kwargs", "chosen",
+                "rejected")
 # Per-row facts kept beside the tokens: the row's place in the data as given, its origin kind, and its length
 # after the cut
 INDEX, KIND, LENGTH = "_index", "_kind", "_length"
@@ -380,8 +381,11 @@ class Building:
         return dataset, facts
 
     def hashes(self, dataset, where_: str):
-        from meepsquared import _data_checks
+        from meepsquared import _data_checks, _preference
 
+        if _preference.CHOSEN_IDS in dataset.column_names:
+            return _map(dataset, _preference.text_hashes, self.folder, f"{where_}: text hashes", self.cores,
+                        fn_kwargs={"tokenizer": self.tokenizer})
         if self.images is not None:
             from datasets import Value
 
@@ -405,7 +409,7 @@ class Building:
 
 
 def preprocess(job, cache_dir, cores: Optional[int] = None, say=print) -> Outcome:
-    """The job's SFT data preprocessed into `<cache_dir>/<key>`: found there when made before with the same key,
+    """The job's SFT or DPO data preprocessed into `<cache_dir>/<key>`: found there when made before with the same key,
     else built now. `say` is told what happens. Refused in a process of a launch (torchrun): there the data is
     preprocessed first, in one process, and the folder given to the job as `preprocessed`."""
     if int(os.environ.get("WORLD_SIZE", 1)) > 1:
@@ -424,8 +428,8 @@ def _preprocess_here(job, cache_dir, cores: Optional[int], say) -> Outcome:
     from meepsquared import _unified_memory, _vision, job as _job
     from meepsquared.models import load_tokenizer
 
-    if job.task != "sft":
-        raise ValueError(f"preprocessing is for SFT's data; the job's task is {job.task!r}")
+    if job.task not in _job.LAID_OUT:
+        raise ValueError(f"preprocessing is for SFT's and DPO's data; the job's task is {job.task!r}")
     if cores is None:
         cores = _unified_memory.job_cores()
     cache_dir = Path(cache_dir)
@@ -442,7 +446,7 @@ def _preprocess_here(job, cache_dir, cores: Optional[int], say) -> Outcome:
     (building / CACHE_FOLDER).mkdir(parents=True)
     try:
         dataset, source = job._dataset(cache_dir=str(building / CACHE_FOLDER))
-        kind, columns = _job.data_format(dataset.column_names, "sft")
+        kind, columns = _job.data_format(dataset.column_names, job.task)
         images = _vision.image_column(columns)
         if images is not None:
             # Refused here when the column holds something else, such as file names
@@ -450,14 +454,15 @@ def _preprocess_here(job, cache_dir, cores: Optional[int], say) -> Outcome:
         eval_dataset = eval_source = None
         if job.eval_data is not None:
             eval_dataset, eval_source = job._eval_dataset(cache_dir=str(building / CACHE_FOLDER))
-            eval_kind, eval_columns = _job.data_format(eval_dataset.column_names, "sft")
+            eval_kind, eval_columns = _job.data_format(eval_dataset.column_names, job.task)
             if eval_kind != kind:
                 raise ValueError(f"eval_data holds {eval_kind}, and the training data {kind}; give both alike")
             if _vision.image_column(eval_columns) != images:
                 raise ValueError(f"eval_data has the columns {eval_columns}, and the training data {columns}; give "
                                  "both their images in a column of the same name, or neither")
         answer_args = {}
-        markers = job._answers(kind, tokenizer, answer_args, [], images)
+        # DPO's loss is on the two answers already
+        markers = job._answers(kind, tokenizer, answer_args, [], images) if job.task == "sft" else None
         max_length = job.recipe.max_length if job.recipe.max_length is not None else _job.MAX_LENGTH
         read = columns if images is not None else None
         key_inputs = inputs(data_identity(job.data, job.split, dataset, read),
@@ -510,13 +515,15 @@ def _processor(job):
 
 def _build(job, build: Building, dataset, eval_dataset, source: str, eval_source: Optional[str], kind: str,
            columns: list, answer_args: dict) -> dict:
-    from trl import SFTConfig
+    from trl import DPOConfig, SFTConfig
 
-    from meepsquared import _batches, _data_checks, _vision
+    from meepsquared import _batches, _data_checks, _preference, _vision
 
     checks = _data_checks
-    args = SFTConfig(output_dir=str(build.folder / CACHE_FOLDER), max_length=None, use_cpu=True, report_to=[],
-                     dataset_num_proc=build.cores if build.cores > 1 else None, **answer_args)
+    pairs = job.task == "dpo"
+    config = DPOConfig if pairs else SFTConfig
+    args = config(output_dir=str(build.folder / CACHE_FOLDER), max_length=None, use_cpu=True, report_to=[],
+                  dataset_num_proc=build.cores if build.cores > 1 else None, **answer_args)
 
     def prepared(data, where_: str):
         import numpy as np
@@ -529,6 +536,8 @@ def _build(job, build: Building, dataset, eval_dataset, source: str, eval_source
         data = data.select_columns([c for c in data.column_names if c in columns or c in (INDEX, KIND, checks.ROW)])
         if build.images is not None:
             return build.count_images(data, where_)
+        if pairs:
+            return _preference.facts(build, _preference.tokenized(build, data, where_, args), where_)
         data, dropped = build.tokenize(data, where_, args)
         return build.facts(data, where_, dropped)
 
@@ -577,7 +586,7 @@ def _build(job, build: Building, dataset, eval_dataset, source: str, eval_source
     synthetic_share = len(where(train, KIND, "synthetic")) / len(train) if has_kinds else None
 
     value = {**{name: facts[name] if name == "rows" else {"count": facts[name]["count"], "rows": facts[name]["rows"]}
-                for name in ("rows", "longer", "answers_cut", "no_answer")},
+                for name in ("rows", "longer", "answers_cut", "no_answer", *(["same_answers"] if pairs else []))},
              "eval_no_answer": ({"count": eval_facts["no_answer"]["count"], "rows": eval_facts["no_answer"]["rows"]}
                                 if eval_facts else None),
              "overlap": 0 if eval_prepared is not None else None, "synthetic_share": synthetic_share}
@@ -588,19 +597,25 @@ def _build(job, build: Building, dataset, eval_dataset, source: str, eval_source
                    f"{facts['answers_cut']['count']:,} of them with answer tokens cut")
     text = (f"{facts['rows']:,} rows render; {fitting}; {facts['no_answer']['count']:,} without answer tokens, "
             "left out")
-    if eval_facts is not None and eval_facts["no_answer"]["count"]:
-        text += f" (and {eval_facts['no_answer']['count']:,} of the evaluation data)"
+    if pairs:
+        text = _preference.checks_text(facts, build.max_length)
+    eval_left_out = sum(eval_facts[name]["count"] for name in ("no_answer", "same_answers")
+                        if name in eval_facts) if eval_facts is not None else 0
+    if eval_left_out:
+        text += f" (and {eval_left_out:,} of the evaluation data)"
     if eval_prepared is not None:
         text += "; no evaluation example is a training example"
     if synthetic_share is not None:
         text += f"; {synthetic_share:.0%} of the training rows synthetic"
     named_parts = [f"{label} {rows_text(facts[name])}"
-                   for name, label in (("answers_cut", "answers cut: rows"), ("no_answer", "no answer: rows"))
-                   if facts[name]["count"]]
+                   for name, label in (("answers_cut", "answers cut: rows"), ("no_answer", "no answer: rows"),
+                                       ("same_answers", "answers alike: rows"))
+                   if name in facts and facts[name]["count"]]
     reason = ("the cut keeps each example's start" + (f"; max_cut_share {job.recipe.max_cut_share:g} refuses more"
                                                        if job.recipe.max_cut_share is not None else
                                                        "; Recipe(max_cut_share=...) refuses more than a share")
-              + "; a row of no answer token trains nothing" + "".join(f"; {part}" for part in named_parts))
+              + ("; a pair without two different answers trains nothing" if pairs
+                 else "; a row of no answer token trains nothing") + "".join(f"; {part}" for part in named_parts))
     if build.images is not None:
         reason = ("an example with images is not cut, and one longer than recipe.max_length is refused; a row of no "
                   "answer trains nothing" + "".join(f"; {part}" for part in named_parts))
@@ -608,10 +623,11 @@ def _build(job, build: Building, dataset, eval_dataset, source: str, eval_source
         if eval_prepared is not None:
             _save(eval_prepared, build.folder / EVAL_FOLDER, columns)
     else:
-        train = build.cut(train, "data")
+        # Pairs are cut as their lengths are counted (meepsquared._preference.facts)
+        train = train if pairs else build.cut(train, "data")
         _save(train, build.folder / TRAIN_FOLDER)
         if eval_prepared is not None:
-            _save(build.cut(eval_prepared, "eval_data"), build.folder / EVAL_FOLDER)
+            _save(eval_prepared if pairs else build.cut(eval_prepared, "eval_data"), build.folder / EVAL_FOLDER)
     return {"decision": {"name": "data_checks", "label": "data checks", "value": value, "text": text,
                          "reason": reason},
             "kind": kind, "columns": columns, "rows": facts["rows"], "trained_rows": len(train),
