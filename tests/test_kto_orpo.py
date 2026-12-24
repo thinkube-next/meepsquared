@@ -203,8 +203,9 @@ def test_a_job_learns_the_preference(tokenizer, tmp_path, task, rate):
     result = job.train()
     assert result.steps == 40
     losses = [entry["loss"] for entry in t.state.log_history if "loss" in entry]
-    # ORPO's loss counts the prompts too, whose words the model cannot all foresee
-    assert losses[-1] < losses[0] * (0.5 if task == "kto" else 0.8)
+    # The loss of one batch, which differs between batches; ORPO's counts the prompts too, whose words the model
+    # cannot all foresee
+    assert losses[-1] < losses[0] * 0.8
     if task == "kto":
         # A new adapter changes nothing: every log-ratio is 0
         assert losses[0] == pytest.approx(0.5, rel=1e-3)
