@@ -21,6 +21,12 @@ model computes the log-probabilities:
   zero), so its copy is the base model: drop_new_reference() removes it, and
   TRL then computes the reference with the adapters switched off. An adapter
   trained before keeps its copy.
+- The reference of full fine-tuning. Without an adapter the model it started
+  from is gone after the first step, and a second copy would take as much
+  memory again. So the model scores the answers once, before its first step
+  (score_ahead), and TRL reads the scores from the data, as its
+  precompute_ref_log_probs does. Scored are the examples the training's laid
+  out micro-batches train, and the evaluation's.
 - The checkpointed layers. The reference pass needs no recomputation, and
   TRL switches checkpointing off for it and on again for every layer.
   layout_kept() switches off the layers that recompute, and back on those
@@ -35,6 +41,7 @@ model computes the log-probabilities:
   the example before it. TRL pairs them ahead, for batches in the data's
   order; WithMismatched pairs them in the micro-batch as it is collated, so
   any order trains. Their pass without gradients also runs as_training().
+  Scored ahead, each example keeps one mismatched answer (mismatched_ahead).
 - ORPO's logits. TRL's ORPOTrainer builds the logits of every token, prompt
   and padding included; fused_forward computes the same figures with TRL's
   fused LM head, a tile at a time.
@@ -69,6 +76,8 @@ COLUMNS = ("prompt", "chosen", "rejected")
 ANSWER_COLUMNS = ("prompt", "completion", LABEL)
 # The balance of the two labels' weighted counts, desirable over undesirable, KTO's paper recommends (Eq. 8)
 BALANCE = (1.0, 4 / 3)
+# The columns that hold the reference's scores of an example's sequences, as TRL's trainers name them
+SCORES = {"dpo": ("ref_chosen_logps", "ref_rejected_logps"), "kto": ("ref_logps", "ref_KL_logps")}
 # The figures of each token TRL's fused LM head returns
 _FIGURES = ("log_probs", "entropy", "log_sum_sq_probs", "mean_logits", "is_top1", "label_mask")
 # The preprocessing's own column: a pair whose two answers are the same tokens
@@ -198,6 +207,130 @@ def mismatched_as_training(compute):
             return compute(self, model, batch)
 
     return computed
+
+
+# The reference of full fine-tuning
+
+def scores_later(precompute, task: str):
+    """TRL's _precompute_ref_logps, which scores a dataset as the trainer is built, for a model whose every weight
+    trains (meepsquared._full): the trainer's own data waits for its first step (see scored_first), when its
+    micro-batches are laid out; a dataset given to evaluate() before that is scored at once."""
+    from meepsquared import _full
+
+    @functools.wraps(precompute)
+    def computed(self, dataset, *args, **kwargs):
+        if not _full.is_full(self.model):
+            return precompute(self, dataset, *args, **kwargs)
+        # Set once the trainer is built
+        return _scored(self, dataset, task) if hasattr(self, "_meepsquared_scored") else dataset
+
+    return computed
+
+
+def no_hash(hash_module):
+    """TRL's hash_module, which reads every weight to name the scores' cache, but not for a model whose scores are
+    not cached (see scores_later)."""
+    from meepsquared import _full
+
+    @functools.wraps(hash_module)
+    def hashed(module):
+        return None if _full.is_full(module) else hash_module(module)
+
+    return hashed
+
+
+def scored_first(run, task: str):
+    """The trainer's train() or evaluate(), after the starting model has scored the answers."""
+
+    @functools.wraps(run)
+    def after_scores(self, *args, **kwargs):
+        if getattr(self, "_meepsquared_scored", True) is False:
+            score_ahead(self, task)
+        return run(self, *args, **kwargs)
+
+    return after_scores
+
+
+def score_ahead(trainer, task: str) -> None:
+    """Give the trainer's data the scores of the model as it is now, the reference: the examples its micro-batches
+    train where they are laid out (meepsquared._batches), else all, and the evaluation's."""
+    if trainer.state.global_step:
+        raise RuntimeError("the reference's scores are the starting model's, and this model has trained already")
+    layout = getattr(trainer, "_meepsquared_layout", None)
+    rows = sorted({row for batch in layout.trained for row in batch}) if layout is not None else None
+    trainer.train_dataset = _scored(trainer, trainer.train_dataset, task, rows)
+    held = trainer.eval_dataset
+    if isinstance(held, dict):
+        trainer.eval_dataset = {name: _scored(trainer, dataset, task) for name, dataset in held.items()}
+    elif held is not None:
+        trainer.eval_dataset = _scored(trainer, held, task)
+    trainer._meepsquared_scored = True
+
+
+def _scored(trainer, dataset, task: str, rows: Optional[list] = None):
+    """The dataset with the columns SCORES, computed by the trainer's model in micro-batches of like lengths, each
+    process its share. A row outside `rows` holds NaN."""
+    import torch
+    import torch.distributed as dist
+
+    if task == "kto" and trainer.calculate_KL and MISMATCHED_IDS not in dataset.column_names:
+        dataset = mismatched_ahead(dataset, trainer.args.seed)
+    names = SCORES[task] if task == "dpo" or trainer.calculate_KL else SCORES[task][:1]
+    rows = list(range(len(dataset))) if rows is None else rows
+    each = len(_ids_of(dataset)) - 1
+    tokens = lengths(dataset, trainer.args.max_length)
+    ordered = sorted(rows, key=lambda row: max(tokens[each * row:each * (row + 1)]), reverse=True)
+    size = trainer.args.per_device_train_batch_size
+    batches = [ordered[start:start + size] for start in range(0, len(ordered), size)]
+    process, count = trainer.accelerator.process_index, trainer.accelerator.num_processes
+    model, device, found = trainer.model, trainer.accelerator.device, []
+    was_training, given = model.training, model.__dict__.get("forward")
+    if getattr(trainer.accelerator, "native_amp", False):
+        # As in training, where Accelerate turns the outputs to float32 before they are summed
+        from accelerate.utils import convert_outputs_to_fp32
+
+        model.forward = convert_outputs_to_fp32(model.forward)
+    # In training mode the layers run as they do in training (see as_training)
+    model.train()
+    try:
+        for batch in batches[process::count]:
+            inputs = trainer.data_collator([dataset[row] for row in batch])
+            inputs = {name: value.to(device) if isinstance(value, torch.Tensor) else value
+                      for name, value in inputs.items()}
+            scores = trainer.compute_ref_log_probs(model, inputs)[:len(names)]
+            found += zip(batch, *(column.float().tolist() for column in scores))
+    finally:
+        model.train(was_training)
+        if given is not None:
+            model.forward = given
+        else:
+            model.__dict__.pop("forward", None)
+    if count > 1:
+        shares = [None] * count
+        dist.all_gather_object(shares, found)
+        found = [scored for share in shares for scored in share]
+    columns = {name: [float("nan")] * len(dataset) for name in names}
+    for row, *scores in found:
+        for name, score in zip(names, scores):
+            columns[name][row] = score
+    for name, column in columns.items():
+        dataset = dataset.add_column(name, column)
+    return dataset
+
+
+def mismatched_ahead(dataset, seed: int):
+    """The dataset with, for each example, the answer of an example with another prompt, chosen in a seeded order;
+    where every prompt is the same, any other example's."""
+    import torch
+
+    prompts, answers = dataset[PROMPT_IDS], dataset[COMPLETION_IDS]
+    order = torch.randperm(len(dataset), generator=torch.Generator().manual_seed(seed)).tolist()
+    partners = [0] * len(order)
+    for place, row in enumerate(order):
+        others = (order[place - back] for back in range(1, len(order)))
+        first = order[place - 1]
+        partners[row] = next((other for other in others if prompts[other] != prompts[row]), first)
+    return dataset.add_column(MISMATCHED_IDS, [answers[partner] for partner in partners])
 
 
 def fused_forward(forward):
@@ -410,9 +543,10 @@ def label_weights(desirable: int, undesirable: int) -> tuple:
     return 1.0, max(ratio / high, 1.0)
 
 
-def inputs_of(share: float, task: str = "dpo"):
+def inputs_of(share: float, task: str = "dpo", scored: bool = False):
     """How a batch of a Shape is made for the timed steps (see meepsquared._sessions.time_steps): the padded batch
-    TRL's collator gives the task for sequences of those lengths, the last `share` of each an answer."""
+    TRL's collator gives the task for sequences of those lengths, the last `share` of each an answer. `scored`: with
+    the reference's scores beside them (see score_ahead)."""
 
     def of_task(shape, device) -> dict:
         import torch
@@ -426,6 +560,9 @@ def inputs_of(share: float, task: str = "dpo"):
             columns = {"input_ids": batch["input_ids"], "attention_mask": batch["attention_mask"], "labels": labels}
             batch = {f"{side}_{name}": tensor[place::2] for place, side in enumerate(("chosen", "rejected"))
                      for name, tensor in columns.items()}
+        if scored and task in SCORES:
+            examples = shape.rows if task == "kto" else shape.rows // 2
+            batch.update({name: torch.zeros(examples, device=device) for name in SCORES[task]})
         return batch
 
     def make(shape, device) -> dict:

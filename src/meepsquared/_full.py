@@ -38,8 +38,8 @@ CHUNK = 2**26
 LOW_BYTES = 2
 # The optimizers whose update is elementwise, by Transformers' names
 OPTIMIZERS = ("adamw_8bit", "adamw_bnb_8bit", "adamw_torch", "adamw_torch_fused", "lion_8bit", "lion", "sgd")
-# The tasks that train without a second, frozen copy of the model
-TASKS = ("sft", "orpo")
+# The tasks full fine-tuning trains; DPO and KTO with their reference scored ahead (meepsquared._preference)
+TASKS = ("sft", "dpo", "kto", "orpo")
 
 
 def is_full(model) -> bool:
@@ -185,10 +185,8 @@ def trainable_bytes(model, state: int) -> int:
 def check_trainer(kind: str, args, info: dict) -> None:
     """Refuse the trainers and the settings full fine-tuning does not train with."""
     if kind not in TASKS:
-        raise NotImplementedError(f"full fine-tuning trains SFT and ORPO, not {kind.upper()}: "
-                                  + ("vLLM and the trainer exchange adapters" if kind == "grpo" else
-                                     "its loss compares the model with the one it started from, which without an "
-                                     "adapter is a second copy of the model") + "; train it with LoRA")
+        raise NotImplementedError(f"full fine-tuning trains {', '.join(t.upper() for t in TASKS)}, not "
+                                  f"{kind.upper()}; train it with LoRA")
     if getattr(args, "fsdp", None):
         raise NotImplementedError("full fine-tuning does not train under FSDP; with several GPUs it trains under DDP")
     if info.get("split"):

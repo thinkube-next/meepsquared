@@ -310,6 +310,11 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
                 args = bound.arguments["args"] = config_cls(output_dir=f"{name}-{kind.upper()}")
             if full:
                 _full.check_trainer(kind, args, info)
+                if kind in _preference.REFERENCED:
+                    if bound.arguments.get("ref_model") is not None:
+                        raise ValueError("ref_model: with full fine-tuning the reference is the model as it starts, "
+                                         "which scores the answers before the first step; leave ref_model out")
+                    args.precompute_ref_log_probs = True
             given = getattr(args, _GIVEN, set())
             images = _with_images(bound, info, kind)
             if images:
@@ -483,6 +488,8 @@ def _patch(trainer_cls, config_cls, kind: str, trl_1: bool) -> None:
             from meepsquared import _compile
 
             _compile.apply(trainer.model, passes=2 if kind in _preference.REFERENCED else 1)
+        if full and kind in _preference.REFERENCED:
+            trainer._meepsquared_scored = False
 
     trainer_init_from_model._meepsquared = True
     trainer_cls.__init__ = trainer_init_from_model
@@ -507,6 +514,7 @@ def patch_trainers() -> None:
     def patch_dpo(module) -> None:
         _patch(module.DPOTrainer, module.DPOConfig, "dpo", trl_1)
         module.DPOTrainer._prepare_dataset = _preference.skip_tokenized(module.DPOTrainer._prepare_dataset)
+        score_first(module, module.DPOTrainer, "dpo")
         keep_layout(module, reference=True)
 
     def patch_kto(module) -> None:
@@ -514,6 +522,7 @@ def patch_trainers() -> None:
         _patch(trainer_cls, module.KTOConfig, "kto", trl_1)
         trainer_cls._prepare_dataset = _preference.skip_tokenized(trainer_cls._prepare_dataset, _preference.ANSWER_IDS)
         trainer_cls._compute_kl_logps = _preference.mismatched_as_training(trainer_cls._compute_kl_logps)
+        score_first(module, trainer_cls, "kto")
         keep_layout(module, reference=True)
 
     def patch_orpo(module) -> None:
@@ -521,6 +530,12 @@ def patch_trainers() -> None:
         trainer_cls.__init__ = _preference.takes_tokenized(trainer_cls.__init__)
         _patch(trainer_cls, module.ORPOConfig, "orpo", trl_1)
         trainer_cls.concatenated_forward = _preference.fused_forward(trainer_cls.concatenated_forward)
+
+    def score_first(module, trainer_cls, task: str) -> None:
+        module.hash_module = _preference.no_hash(module.hash_module)
+        trainer_cls._precompute_ref_logps = _preference.scores_later(trainer_cls._precompute_ref_logps, task)
+        trainer_cls.train = _preference.scored_first(trainer_cls.train, task)
+        trainer_cls.evaluate = _preference.scored_first(trainer_cls.evaluate, task)
 
     def keep_layout(module, reference: bool = False) -> None:
         module.disable_gradient_checkpointing = _preference.layout_kept(module.disable_gradient_checkpointing,

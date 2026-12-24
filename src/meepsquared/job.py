@@ -115,6 +115,9 @@ KTO_LEARNING_RATE = 5e-6
 KTO_LR_SOURCE = "the KTO paper's (section 4.2), which found it best for full fine-tuning and for LoRA"
 ORPO_LEARNING_RATE = 8e-6
 ORPO_LR_SOURCE = "the ORPO paper's (appendix C)"
+# The same handbook's recipe that trains every weight
+DPO_FULL_LEARNING_RATE = 5e-7
+DPO_FULL_LR_SOURCE = "the full DPO recipe of Hugging Face's alignment-handbook (zephyr-7b-dpo-full)"
 PREFERENCE_RATES = {"dpo": (DPO_LEARNING_RATE, DPO_LR_SOURCE), "kto": (KTO_LEARNING_RATE, KTO_LR_SOURCE),
                     "orpo": (ORPO_LEARNING_RATE, ORPO_LR_SOURCE)}
 # KTO's batch. Each forward pass estimates the loss's reference point from its own examples, each prompt with
@@ -846,7 +849,7 @@ class TrainingJob:
         "label", true for a desirable answer; for GRPO, prompts.
     task: "sft", "dpo", "kto", "orpo" or "grpo". method: "lora", "qlora"
         (4-bit weights), "fp8" or "nvfp4" (Blackwell's FP4); "full" trains
-        every weight and no adapter, for SFT and ORPO (see meepsquared._full).
+        every weight and no adapter, not for GRPO (see meepsquared._full).
         None (in YAML also "auto") is auto mode's: for these tasks, LoRA where
         it fits the memory, else QLoRA (see meepsquared._fit); "lora" for the
         other tasks.
@@ -1087,7 +1090,7 @@ class TrainingJob:
         from meepsquared import _full
 
         if self.task not in _full.TASKS:
-            raise NotImplementedError(f"method='full' trains the tasks {' and '.join(map(repr, _full.TASKS))}, not "
+            raise NotImplementedError(f"method='full' trains the tasks {', '.join(map(repr, _full.TASKS))}, not "
                                       f"{self.task!r}")
         for name in ADAPTER_RECIPE:
             if getattr(self.recipe, name) is not None:
@@ -2483,6 +2486,8 @@ class TrainingJob:
                         f"({RATE_RULE}); {size_why}")
         else:
             rate_auto, rate_why = PREFERENCE_RATES[self.task] if preference else (rate_base, size_why)
+            if full and self.task == "dpo":
+                rate_auto, rate_why = DPO_FULL_LEARNING_RATE, DPO_FULL_LR_SOURCE
         rate = recipe.learning_rate if recipe.learning_rate is not None else rate_auto
         decisions.append(_decide("learning_rate", "learning rate", recipe.learning_rate, rate_auto,
                                  lambda r: f"{r:g}", rate_why))
@@ -2526,6 +2531,11 @@ class TrainingJob:
                                      lambda b: f"{b:g}", f"TRL's default; {BETA_MEANING[self.task]}"))
             if recipe.beta is not None:
                 args["beta"] = recipe.beta
+            if full and self.task in _preference.REFERENCED:
+                decisions.append(Decision("reference", "reference", "scored_ahead",
+                                          "the starting model scores each answer once, before the first step",
+                                          "a second copy of the model would take as much memory again; the time of "
+                                          "the scoring is not in the plan's"))
         if self.task == "kto":
             args.update(_label_weights(recipe, prepared, decisions))
         if self.task in LAID_OUT:
@@ -2671,8 +2681,9 @@ class TrainingJob:
                                                              not loading.padded, loading.multiple)
             largest = max(trained_shapes, key=lambda s: s.tokens)
             median = _checkpointing.median_batch(trained_shapes)
-            inputs_of = (_preference.inputs_of(_preference.answer_share(prepared), self.task) if preference
-                         else _sessions.language_model_inputs)
+            inputs_of = _sessions.language_model_inputs
+            if preference:
+                inputs_of = _preference.inputs_of(_preference.answer_share(prepared), self.task, scored=full)
             if images:
                 # The job's own micro-batches: with images, a batch cannot be made from its lengths alone
                 def inputs_of(batch, device):
@@ -2854,7 +2865,8 @@ ORDER = ["gpus", "method", "fit", "loading", "allocator_cap", "weights", "attent
          "micro_batch",
          "accumulation", "order", "rank",
          "alpha", "dropout", "targets", "vision_layers", "experts", "optimizer", "learning_rate", "schedule", "warmup_steps",
-         "max_grad_norm", "weight_decay", "beta", "desirable_weight", "undesirable_weight", "length", "duration",
+         "max_grad_norm", "weight_decay", "beta", "reference", "desirable_weight", "undesirable_weight", "length",
+         "duration",
          "shares", "memory", "measurements", "evaluation",
          "milestones",
          "milestone_weights", "milestone_engine",
