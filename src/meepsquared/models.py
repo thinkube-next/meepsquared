@@ -512,8 +512,10 @@ class MeepLanguageModel:
 
         The weights stay in bfloat16, and the trainer's optimizer keeps the
         rest of each one's float32 value, so that small updates are not lost
-        (see meepsquared._full). TRL's SFTTrainer and ORPOTrainer train it, on one
-        GPU or under DDP. use_gradient_checkpointing and compile_layers are
+        (see meepsquared._full). TRL's SFTTrainer, DPOTrainer, KTOTrainer and
+        ORPOTrainer train it, on one GPU or under DDP; for DPO and KTO the model
+        scores the answers once before its first step, in place of a second
+        copy. use_gradient_checkpointing and compile_layers are
         get_peft_model's. The model returned also has get_peft_model's
         save_pretrained_merged and push_to_hub_merged, which write the whole
         model in 16 bits.

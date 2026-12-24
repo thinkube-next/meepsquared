@@ -45,7 +45,7 @@ def test_two_processes_train_with_unused_parameter_search_off(tmp_path):
 
 
 @pytest.mark.parametrize("task, method", [("sft", "lora"), ("dpo", "lora"), ("kto", "lora"), ("orpo", "lora"),
-                                          ("sft", "full")])
+                                          ("sft", "full"), ("dpo", "full")])
 def test_each_process_trains_its_share_of_the_micro_batches_laid_out(tmp_path, monkeypatch, task, method):
     monkeypatch.setenv("TASK", task)
     monkeypatch.setenv("METHOD", method)
