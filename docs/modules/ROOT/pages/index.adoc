@@ -3,9 +3,11 @@
 
 _Fast LoRA and QLoRA fine-tuning on Hugging Face Transformers, PEFT and TRL, built only from permissively licensed parts._
 
+Use Meep² as a standalone Python package or run it from the command line. You can xref:get-started.adoc[train your first adapter] on your own GPU without installing Thinkube.
+
 == What Meep² is
 
-Meep² is an easy-to-use LoRA and QLoRA fine-tuning engine for Hugging Face models: you name the model, the data and the method, and it decides the rest. It measures your model, your data and your GPU, and prints a plan with the reason for each choice. It trains with TRL's own trainers and reaches the same loss as TRL, 2.2 to 2.9 times faster than Unsloth over a full epoch on this year's architectures, with the parameters it sets automatically (xref:benchmarks.adoc[Benchmarks]). It runs on one GPU or several in one machine (xref:several-gpus.adoc[Several GPUs]), including GPUs that share memory with the CPU, such as the DGX Spark. Meep² is the fine-tuning engine of https://thinkube.org[Thinkube].
+Meep² is an easy-to-use LoRA and QLoRA fine-tuning engine for Hugging Face models: you name the model, the data and the method, and it decides the rest. It measures your model, your data and your GPU, and prints a plan with the reason for each choice. It trains with TRL's own trainers and reaches the same loss as TRL, 2.2 to 2.9 times faster than Unsloth over a full epoch on this year's architectures, with the parameters it sets automatically (xref:benchmarks.adoc[Benchmarks]). It runs on one GPU or several in one machine (xref:several-gpus.adoc[Several GPUs]), including GPUs that share memory with the CPU, such as the DGX Spark. https://thinkube.org[Thinkube] also uses Meep² for fine-tuning.
 
 .TL;DR
 Describe a training job with `m2.TrainingJob(model=..., data=..., method=...)`. `job.plan()` shows what Meep² will do on your machine and why. `job.train()` trains with TRL, and `result.save("out")` writes the adapter. The same job can be a YAML file, run with `meepsquared train job.yaml`.

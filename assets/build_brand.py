@@ -7,42 +7,41 @@ thinkube-style's development dependencies. The generated SVGs need no fonts.
 """
 import argparse
 from pathlib import Path
-import xml.etree.ElementTree as ET
+
+from fontTools.pens.transformPen import TransformPen
 
 from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.ttLib import TTFont
 
 HERE = Path(__file__).resolve().parent
-NS = "http://www.w3.org/2000/svg"
-ET.register_namespace("", NS)
-
 
 def build(style):
-    icons = style / "public/icons"
-    mark = ET.parse(icons / "tk_logo.svg").getroot()
-    mark[0].text = "thinkube Meep²"
-    mark[1].set("class", "mark")
-    ET.SubElement(mark, f"{{{NS}}}style").text = "@media(prefers-color-scheme:dark){.mark{fill:#edf4f1}}"
-    ET.ElementTree(mark).write(HERE / "meepsquared.svg", encoding="unicode")
-
-    # Use the same Poppins Medium baseline and scale as the trainer descriptor.
-    logo = ET.parse(icons / "tk_full_logo.svg").getroot()
-    logo[0].text = "thinkube Meep²"
-    # Allow for the descender of the p.
-    logo.set("viewBox", "116 212 1924 540")
-    descriptor = ET.SubElement(logo[1], f"{{{NS}}}g", transform="translate(618 695) scale(.17 -.17)")
-    with TTFont(style / "node_modules/@fontsource/poppins/files/poppins-latin-500-normal.woff") as font:
+    with TTFont(style / "node_modules/@fontsource/poppins/files/poppins-latin-600-normal.woff") as font:
         glyphs = font.getGlyphSet()
-        x = 0
-        for char in "Meep²":
-            glyph = glyphs[font.getBestCmap()[ord(char)]]
-            pen = SVGPathPen(glyphs)
-            glyph.draw(pen)
-            ET.SubElement(descriptor, f"{{{NS}}}path", transform=f"translate({x} 0)", d=pen.getCommands())
-            x += glyph.width
+        cmap = font.getBestCmap()
+
+        def outline(text, x, baseline, scale):
+            pen = SVGPathPen(glyphs, ntos=lambda n: f"{round(n, 2):g}")
+            for char in text:
+                glyph = glyphs[cmap[ord(char)]]
+                glyph.draw(TransformPen(pen, (scale, 0, 0, -scale, x, baseline)))
+                x += glyph.width * scale
+            return pen.getCommands()
+
+        # Enlarge the superscript for the standalone icon at tab sizes.
+        icon = outline("m", -17, 364, .319) + outline("²", 266, 337, .46)
+        name = outline("Meep²", -40, 500, .69)
+
+    def svg(viewbox, ink, content, css=""):
+        return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{viewbox}" role="img">'
+                f'<title>Meep²</title>{css}<g fill="{ink}" fill-rule="evenodd">'
+                f'<path d="{content}"/></g></svg>\n')
+
+    css = "<style>@media(prefers-color-scheme:dark){g{fill:#edf4f1}}</style>"
+    (HERE / "meepsquared.svg").write_text(svg("0 0 421 372", "#102f35", icon, css))
     for theme, ink in (("light", "#102f35"), ("dark", "#edf4f1")):
-        logo[1].set("fill", ink)
-        ET.ElementTree(logo).write(HERE / f"meepsquared-logo-{theme}.svg", encoding="unicode")
+        logo = svg("0 0 2139 690", ink, name)
+        (HERE / f"meepsquared-logo-{theme}.svg").write_text(logo)
 
 
 if __name__ == "__main__":

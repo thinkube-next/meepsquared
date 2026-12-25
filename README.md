@@ -1,11 +1,13 @@
 <h1>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/thinkube-next/meepsquared/main/assets/meepsquared-logo-dark.svg">
-    <img alt="thinkube Meep²" src="https://raw.githubusercontent.com/thinkube-next/meepsquared/main/assets/meepsquared-logo-light.svg" width="285" height="80">
+    <img alt="Meep²" src="https://raw.githubusercontent.com/thinkube-next/meepsquared/main/assets/meepsquared-logo-light.svg" width="217" height="70">
   </picture>
 </h1>
 
 **Fast LoRA and QLoRA fine-tuning on Hugging Face Transformers, PEFT and TRL, under permissive licenses.**
+
+Use Meep² directly from Python or the command line on your own GPU. Thinkube integration is optional.
 
 [Documentation](https://thinkube.org/meepsquared/) · [Benchmarks](https://thinkube.org/meepsquared/benchmarks.html) · [Licensing](https://thinkube.org/meepsquared/licensing.html) · [Notebooks](notebooks/)
 
