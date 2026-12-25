@@ -1,7 +1,7 @@
 <h1>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/thinkube/meepsquared/main/assets/meepsquared-logo-dark.svg">
-    <img alt="Meep²" src="https://raw.githubusercontent.com/thinkube/meepsquared/main/assets/meepsquared-logo-light.svg" width="239" height="80">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/thinkube-next/meepsquared/main/assets/meepsquared-logo-dark.svg">
+    <img alt="thinkube Meep²" src="https://raw.githubusercontent.com/thinkube-next/meepsquared/main/assets/meepsquared-logo-light.svg" width="285" height="80">
   </picture>
 </h1>
 

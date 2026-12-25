@@ -7,6 +7,7 @@ One group per model and method, one bar per arm: the mean training tokens per se
 over the range of the three. Run from the repository's root: python benchmarks/make_readme_chart.py
 """
 
+import argparse
 import json
 import statistics
 from pathlib import Path
@@ -35,12 +36,12 @@ ARMS = [  # (legend, label suffix in the results)
     ("Unsloth, fastest (no checkpointing)", "unsloth-no-checkpointing"),
     ("Meep²", "auto"),
 ]
-# Colours per arm, in this order; checked for colour-vision separation on each theme's surface
+# Use the Thinkube accent for Meep² and neutral shades for comparisons.
 THEMES = {
-    "light": {"surface": "#ffffff", "ink": "#1f2328", "muted": "#59636e", "grid": "#d8dee4",
-              "arms": ["#8F5D04", "#D14E95", "#7A4ABA", "#008CA0"]},
-    "dark": {"surface": "#0d1117", "ink": "#e6edf3", "muted": "#9198a1", "grid": "#30363d",
-             "arms": ["#B07A1E", "#E0569F", "#8E66D6", "#1AA3B8"]},
+    "light": {"surface": "#f7f9f8", "ink": "#102f35", "muted": "#49645f", "grid": "#cfdfda",
+              "arms": ["#829994", "#647c79", "#344d50", "#076b5d"]},
+    "dark": {"surface": "#142326", "ink": "#edf4f1", "muted": "#b0c7c1", "grid": "#385153",
+             "arms": ["#69827f", "#93a9a4", "#c5d6d1", "#37d9ba"]},
 }
 
 
@@ -220,7 +221,29 @@ def draw_epoch_loss(theme: str) -> Path:
     return path
 
 
-if __name__ == "__main__":
+def render():
     for name in THEMES:
         print(draw_epoch(name))
         print(draw_epoch_loss(name))
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--style", type=Path, help="thinkube-style checkout with Poppins installed")
+    args = parser.parse_args()
+    if args.style:
+        from tempfile import TemporaryDirectory
+        from fontTools.ttLib import TTFont
+        from matplotlib import font_manager
+
+        with TemporaryDirectory() as tmp:
+            for weight in (400, 700):
+                source = args.style / f"node_modules/@fontsource/poppins/files/poppins-latin-{weight}-normal.woff"
+                ttf = Path(tmp) / f"Poppins-{weight}.ttf"
+                with TTFont(source) as font:
+                    font.flavor = None
+                    font.save(ttf)
+                font_manager.fontManager.addfont(ttf)
+            plt.rcParams["font.family"] = ["Poppins", "DejaVu Sans"]
+            render()
+    else:
+        render()
